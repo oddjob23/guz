@@ -426,7 +426,7 @@ impl Default for MonitorSnapshot {
     fn default() -> Self {
         Self {
             connected: false,
-            model_name: "Dell U3225QE".to_string(),
+            model_name: "External Display".to_string(),
             status_text: "No DDC/CI monitor".to_string(),
             brightness: 50,
             contrast: 75,

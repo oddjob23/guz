@@ -471,7 +471,7 @@ impl LauncherPlugin for DellMonitorPlugin {
     }
 
     fn name(&self) -> &'static str {
-        "Dell Monitor Control"
+        "Monitor & Display Control"
     }
 
     fn description(&self) -> &'static str {

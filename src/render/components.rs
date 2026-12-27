@@ -319,7 +319,7 @@ pub fn draw_search_bar(
             UiMode::MonitorControl => "Monitor & window layout commands...",
             UiMode::Clipboard => "Filter clipboard history...",
             UiMode::Settings => "Search plugins and preferences...",
-            _ => "Search apps, files, calc, Dell U3225QE...",
+            _ => "Search apps, files, math, clipboard, commands...",
         };
         formats.draw_text(
             dc,
