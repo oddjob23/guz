@@ -9,7 +9,7 @@ pub mod surface;
 pub mod text;
 
 use crate::animate::AnimationState;
-use crate::core::{Category, ThemeTokens, UiMode, UiState};
+use crate::core::{Category, UiMode, UiState};
 use crate::perf::{PerfSnapshot, SPARKLINE_LEN};
 use crate::render::components::{
     ROW_H, compute_category_pill_rect, draw_card_shell, draw_category_strip, draw_footer,
@@ -344,7 +344,7 @@ impl Renderer {
             center_y_px,
         );
 
-        let tokens = ThemeTokens::for_dark(state.is_dark);
+        let tokens = state.theme_tokens;
         let width_dp = self.width_dp;
 
         let border_brush = self.surface.border_brush(state.is_dark, card_h_dp).clone();

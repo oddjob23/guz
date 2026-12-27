@@ -14,7 +14,10 @@ pub use backdrop::{
 pub use focus_guard::should_suppress_hotkey;
 pub use hotkey::{DEFAULT_HOTKEY_SPEC, HOTKEY_ID, HotkeyManager, HotkeyRegistration, parse_hotkey};
 pub use ime::{TextInputState, read_clipboard_text};
-pub use theme::{current_theme_tokens, is_immersive_color_set_change, system_is_dark, tokens_for_dark};
+pub use theme::{
+    current_theme_tokens, is_immersive_color_set_change, system_accent_rgb, system_high_contrast,
+    system_is_dark, tokens_for_dark, tokens_for_mode,
+};
 pub use tray::{TrayAction, TrayIcon, WM_APP_TRAY_ICON};
 
 use crate::core::{UiMode, WindowCommand, WM_APP_TOGGLE_OVERLAY};
@@ -44,11 +47,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WA_INACTIVE,
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE, WM_APP, WM_CHAR,
-    WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_HOTKEY, WM_IME_COMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEWHEEL, WM_MOUSEMOVE, WM_NCCALCSIZE, WM_PAINT, WM_QUIT, WM_RBUTTONUP,
-    WM_SETTINGCHANGE, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_DWMCOLORIZATIONCOLORCHANGED, WM_ERASEBKGND, WM_HOTKEY, WM_IME_COMPOSITION, WM_KEYDOWN,
+    WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL, WM_MOUSEMOVE,
+    WM_NCCALCSIZE, WM_PAINT, WM_QUIT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE,
+    WM_SYSCHAR, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -940,14 +943,27 @@ unsafe extern "system" fn wndproc(
             LRESULT(0)
         }
         WM_SETTINGCHANGE => {
-            if state.follow_system_theme.get() && is_immersive_color_set_change(lparam) {
-                let dark = system_is_dark();
+            if is_immersive_color_set_change(lparam) {
+                let dark = if state.follow_system_theme.get() {
+                    system_is_dark()
+                } else {
+                    state.is_dark.get()
+                };
                 if dark != state.is_dark.get() {
                     state.is_dark.set(dark);
                     apply_backdrop(hwnd, dark, state.use_acrylic.get());
                 }
                 state.push(PendingEvent::Command(WindowCommand::ThemeChanged(dark)));
             }
+            LRESULT(0)
+        }
+        WM_DWMCOLORIZATIONCOLORCHANGED | WM_SYSCOLORCHANGE => {
+            let dark = if state.follow_system_theme.get() {
+                system_is_dark()
+            } else {
+                state.is_dark.get()
+            };
+            state.push(PendingEvent::Command(WindowCommand::ThemeChanged(dark)));
             LRESULT(0)
         }
         WM_DISPLAYCHANGE => {

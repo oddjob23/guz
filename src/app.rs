@@ -32,7 +32,8 @@ use crate::window::{
     register_hotkey_spec_hwnd, resize_hwnd_px, select_all_hwnd_input, set_backdrop_hwnd,
     set_caret_blink_timer, set_hotkey_guard_config_hwnd, set_hwnd_input, set_perf_hud_timer,
     set_prefer_horizontal_adjust_hwnd, set_settings_mode_hwnd, set_suppress_focus_hide_hwnd,
-    show_hwnd_at_cursor, system_is_dark, toggle_hotkey_manual_pause_hwnd, wake_message_loop_hwnd,
+    show_hwnd_at_cursor, system_is_dark, toggle_hotkey_manual_pause_hwnd, tokens_for_mode,
+    wake_message_loop_hwnd,
 };
 
 const MAX_VISIBLE_ROWS: usize = 6;
@@ -92,7 +93,8 @@ impl GuzApp {
         let _ = max_height_dp;
 
         let is_dark = resolve_is_dark(&config);
-        host.set_backdrop(is_dark, config.use_acrylic);
+        let initial_tokens = tokens_for_mode(is_dark);
+        host.set_backdrop(initial_tokens.is_dark, config.use_acrylic);
 
         let renderer = Renderer::new(hwnd, width_px, init_height_px, dpi_scale, mon.refresh_hz)?;
 
@@ -134,7 +136,8 @@ impl GuzApp {
         set_backdrop_hwnd(hwnd, is_dark, config.use_acrylic, config.theme == ThemeMode::System);
 
         let mut state = UiState::default();
-        state.is_dark = is_dark;
+        state.is_dark = initial_tokens.is_dark;
+        state.theme_tokens = initial_tokens;
         state.use_acrylic = config.use_acrylic;
         state.show_perf_hud = start_with_perf_hud;
         state.plugin_toggles = build_settings_toggles_from(&plugins, &config, hwnd);
@@ -757,11 +760,13 @@ impl GuzApp {
         self.config = load_config();
         self.monitor_profiles = load_monitor_profiles();
         let is_dark = resolve_is_dark(&self.config);
-        self.state.is_dark = is_dark;
+        let tokens = tokens_for_mode(is_dark);
+        self.state.is_dark = tokens.is_dark;
+        self.state.theme_tokens = tokens;
         self.state.use_acrylic = self.config.use_acrylic;
         set_backdrop_hwnd(
             self.hwnd,
-            is_dark,
+            tokens.is_dark,
             self.config.use_acrylic,
             self.config.theme == ThemeMode::System,
         );
@@ -975,11 +980,22 @@ impl WindowCallbacks for GuzApp {
                 self.force_dirty = true;
             }
             WindowCommand::ReloadConfig => self.reload_config(),
-            WindowCommand::ThemeChanged(is_dark) => {
-                if self.config.theme == ThemeMode::System {
-                    self.state.is_dark = is_dark;
-                    self.force_dirty = true;
-                }
+            WindowCommand::ThemeChanged(sys_dark) => {
+                let effective_dark = match self.config.theme {
+                    ThemeMode::System => sys_dark,
+                    ThemeMode::Dark => true,
+                    ThemeMode::Light => false,
+                };
+                let tokens = tokens_for_mode(effective_dark);
+                self.state.theme_tokens = tokens;
+                self.state.is_dark = tokens.is_dark;
+                set_backdrop_hwnd(
+                    self.hwnd,
+                    tokens.is_dark,
+                    self.config.use_acrylic,
+                    self.config.theme == ThemeMode::System,
+                );
+                self.force_dirty = true;
             }
             WindowCommand::DisplayChanged => {
                 let mon = active_monitor_geometry();

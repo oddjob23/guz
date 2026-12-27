@@ -368,6 +368,50 @@ impl ThemeTokens {
             Self::LIGHT
         }
     }
+
+    /// Applies a Windows accent RGB color with luminance clamping so text, icons,
+    /// sliders, and focus rings stay legible in both Dark and Light modes.
+    pub fn with_accent(mut self, r: u8, g: u8, b: u8) -> Self {
+        let mut rf = r as f32 / 255.0;
+        let mut gf = g as f32 / 255.0;
+        let mut bf = b as f32 / 255.0;
+        let lum = 0.2126 * rf + 0.7152 * gf + 0.0722 * bf;
+
+        if self.is_dark && lum < 0.42 {
+            let t = ((0.42 - lum) / (1.0 - lum).max(0.01)).clamp(0.0, 0.78);
+            rf += (1.0 - rf) * t;
+            gf += (1.0 - gf) * t;
+            bf += (1.0 - bf) * t;
+        } else if !self.is_dark && lum > 0.56 {
+            let target_r = 15.0 / 255.0;
+            let target_g = 23.0 / 255.0;
+            let target_b = 42.0 / 255.0;
+            let t = ((lum - 0.56) / lum.max(0.01)).clamp(0.0, 0.78);
+            rf += (target_r - rf) * t;
+            gf += (target_g - gf) * t;
+            bf += (target_b - bf) * t;
+        }
+
+        self.accent = Color {
+            r: rf.clamp(0.0, 1.0),
+            g: gf.clamp(0.0, 1.0),
+            b: bf.clamp(0.0, 1.0),
+            a: 1.0,
+        };
+        self.accent_soft = Color {
+            r: self.accent.r,
+            g: self.accent.g,
+            b: self.accent.b,
+            a: if self.is_dark { 0.20 } else { 0.16 },
+        };
+        self.selection_fill = Color {
+            r: self.accent.r,
+            g: self.accent.g,
+            b: self.accent.b,
+            a: if self.is_dark { 0.14 } else { 0.11 },
+        };
+        self
+    }
 }
 
 /// Complete render-ready UI state snapshot handed to Direct2D each frame.
@@ -390,6 +434,7 @@ pub struct UiState {
     pub toast: Option<String>,
     pub show_perf_hud: bool,
     pub is_dark: bool,
+    pub theme_tokens: ThemeTokens,
     pub use_acrylic: bool,
     pub plugin_toggles: Vec<PluginToggle>,
     pub hotkey_label: String,
@@ -478,6 +523,7 @@ impl Default for UiState {
             toast: None,
             show_perf_hud: false,
             is_dark: true,
+            theme_tokens: ThemeTokens::DARK,
             use_acrylic: false,
             plugin_toggles: Vec::new(),
             hotkey_label: "Alt + Space".to_string(),
