@@ -4,7 +4,7 @@
 
 Built with pure Win32 + Direct2D + DirectWrite + DirectComposition — **no Electron, no WebView2, no async runtime, 0.00% idle CPU**, and under **1 MB** single-file binary with zero external runtime dependencies.
 
-> **Try it safely first:** Open [`docs/demo.html`](docs/demo.html) in any browser — it simulates Guz's UI and shortcuts locally with mock data before you download or run anything.
+![Guz — Fast Native Windows 11 Launcher & Utility Bar](docs/assets/guz-hero.png)
 
 ---
 
