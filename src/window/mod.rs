@@ -68,6 +68,8 @@ pub const WM_APP_CARET_BLINK: u32 = 0x8013;
 pub const WM_APP_OPEN_SETTINGS: u32 = 0x8014;
 /// Emitted through `on_app_message` when `Enter` is released (cancels press-and-hold delete).
 pub const WM_APP_ENTER_UP: u32 = 0x8015;
+/// Emitted through `on_app_message` on `Shift+Tab` (backward focus cycle in MonitorControl).
+pub const WM_APP_SHIFT_TAB: u32 = 0x8016;
 
 /// Acquires the single-instance mutex (`Local\LumaLauncherSingleInstance`).
 /// If another instance is already running, posts `WM_APP_TOGGLE_OVERLAY` to it and returns `None`.
@@ -1009,7 +1011,15 @@ fn handle_key(hwnd: HWND, state: &HostState, vk: u16, ctrl: bool, shift: bool, a
             true
         }
         x if x == VK_TAB.0 => {
-            state.push(PendingEvent::Command(WindowCommand::ToggleActionDrawer));
+            if shift && !ctrl && !alt {
+                state.push(PendingEvent::AppMessage(
+                    WM_APP_SHIFT_TAB,
+                    WPARAM(0),
+                    LPARAM(0),
+                ));
+            } else {
+                state.push(PendingEvent::Command(WindowCommand::ToggleActionDrawer));
+            }
             true
         }
         x if x == VK_UP.0 => {
@@ -1057,7 +1067,9 @@ fn handle_key(hwnd: HWND, state: &HostState, vk: u16, ctrl: bool, shift: bool, a
             true
         }
         x if x == VK_LEFT.0 => {
-            if !shift && state.input.borrow().is_empty() {
+            if !shift && state.prefer_horizontal_adjust.get() {
+                state.push(PendingEvent::Command(WindowCommand::AdjustHorizontal(-1)));
+            } else if !shift && state.input.borrow().is_empty() {
                 state.push(PendingEvent::Command(WindowCommand::CycleCategory(-1)));
             } else if !state.input.borrow().is_empty()
                 && state.input.borrow_mut().move_left(shift)
@@ -1067,7 +1079,9 @@ fn handle_key(hwnd: HWND, state: &HostState, vk: u16, ctrl: bool, shift: bool, a
             true
         }
         x if x == VK_RIGHT.0 => {
-            if !shift && state.input.borrow().is_empty() {
+            if !shift && state.prefer_horizontal_adjust.get() {
+                state.push(PendingEvent::Command(WindowCommand::AdjustHorizontal(1)));
+            } else if !shift && state.input.borrow().is_empty() {
                 state.push(PendingEvent::Command(WindowCommand::CycleCategory(1)));
             } else if !state.input.borrow().is_empty()
                 && state.input.borrow_mut().move_right(shift)

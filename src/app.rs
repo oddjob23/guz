@@ -25,7 +25,7 @@ use crate::render::{HitLayout, Renderer};
 use crate::settings::{AppConfig, MonitorProfileConfig, ThemeMode, load_config, load_monitor_profiles, save_config};
 use crate::window::{
     DEFAULT_WIDTH_DP, HotkeyRegistration, WM_APP_CARET_BLINK, WM_APP_ENTER_UP,
-    WM_APP_OPEN_SETTINGS, WM_APP_SELECT_CATEGORY, WindowCallbacks, WindowHost, active_monitor_geometry,
+    WM_APP_OPEN_SETTINGS, WM_APP_SELECT_CATEGORY, WM_APP_SHIFT_TAB, WindowCallbacks, WindowHost, active_monitor_geometry,
     acquire_single_instance, clear_hwnd_input, dpi_scale_for_hwnd, enable_per_monitor_dpi_v2,
     hide_hwnd, is_hwnd_visible, resize_hwnd_px, select_all_hwnd_input, set_caret_blink_timer,
     set_hwnd_input, set_perf_hud_timer, set_prefer_horizontal_adjust_hwnd,
@@ -168,20 +168,39 @@ impl LumaApp {
         Ok(app)
     }
 
+    fn sync_monitor_cursors(&mut self) {
+        self.state.monitor_cursor_input = self.state.monitor_status.active_input;
+        self.state.monitor_cursor_preset = self.state.monitor_status.active_preset;
+        self.state.monitor_cursor_kvm = self.state.monitor_status.active_kvm;
+        self.state.monitor_cursor_layout = self.state.monitor_status.active_layout;
+    }
+
+    fn set_monitor_focus(&mut self, focus: Option<usize>) {
+        let clamped = focus.map(|i| i.min(6));
+        self.state.monitor_focus = clamped;
+        set_prefer_horizontal_adjust_hwnd(
+            self.hwnd,
+            self.state.mode == UiMode::MonitorControl && clamped.is_some(),
+        );
+        self.force_dirty = true;
+    }
+
     fn set_mode(&mut self, mode: UiMode) {
         if self.state.mode == mode {
             return;
         }
         self.state.mode = mode;
         self.state.selected_action = 0;
-        let prefer_horiz = matches!(mode, UiMode::MonitorControl);
-        set_prefer_horizontal_adjust_hwnd(self.hwnd, prefer_horiz);
-        self.renderer.anim.set_target_height(mode.target_height_dp());
-        self.renderer.anim.trigger_preview_fade();
-        if matches!(mode, UiMode::MonitorControl) {
+        if mode == UiMode::MonitorControl {
             self.plugins.refresh_monitor();
             self.state.monitor_status = self.plugins.monitor_snapshot();
-        } else if matches!(mode, UiMode::Settings) {
+            self.sync_monitor_cursors();
+        } else {
+            self.set_monitor_focus(None);
+        }
+        self.renderer.anim.set_target_height(mode.target_height_dp());
+        self.renderer.anim.trigger_preview_fade();
+        if matches!(mode, UiMode::Settings) {
             self.state.plugin_toggles = self.plugins.toggles();
         }
         self.force_dirty = true;
@@ -304,7 +323,8 @@ impl LumaApp {
 
     fn recompute_results_inner(&mut self, text_changed: bool) {
         let start = qpc_now_ticks();
-        let trimmed = self.state.query.trim();
+        let trimmed_owned = self.state.query.trim().to_string();
+        let trimmed = trimmed_owned.as_str();
         let (next_mode, next_cat) = resolve_mode_for_query(
             trimmed,
             self.state.active_category,
@@ -319,10 +339,18 @@ impl LumaApp {
             self.state.selected_action = 0;
             self.renderer.anim.set_target_height(next_mode.target_height_dp());
             self.renderer.anim.trigger_preview_fade();
+            if next_mode == UiMode::MonitorControl {
+                self.state.monitor_status = self.plugins.monitor_snapshot();
+                self.sync_monitor_cursors();
+                // Entering Monitor via typed query ("dell"/"monitor") focuses Brightness immediately.
+                let init_focus = if !trimmed.is_empty() { Some(0) } else { None };
+                self.set_monitor_focus(init_focus);
+            } else {
+                self.set_monitor_focus(None);
+            }
+        } else if next_mode != UiMode::MonitorControl {
+            set_prefer_horizontal_adjust_hwnd(self.hwnd, false);
         }
-        // Keep plain Left/Right available for category pill cycling when input is empty;
-        // Alt+Left/Right always adjusts monitor sliders.
-        set_prefer_horizontal_adjust_hwnd(self.hwnd, false);
 
         self.state.results.clear();
 
@@ -408,6 +436,49 @@ impl LumaApp {
         self.force_dirty = true;
     }
 
+    fn adjust_monitor_control(&mut self, delta: i32) {
+        match self.state.monitor_focus.unwrap_or(0) {
+            0 => {
+                let next = (self.state.monitor_status.brightness + delta * SLIDER_STEP).clamp(0, 100);
+                self.state.monitor_status.brightness = next;
+                self.plugins.set_brightness(next);
+            }
+            1 => {
+                let next = (self.state.monitor_status.contrast + delta * SLIDER_STEP).clamp(0, 100);
+                self.state.monitor_status.contrast = next;
+                self.plugins.set_contrast(next);
+            }
+            2 => {
+                let next = (self.state.monitor_status.volume + delta * SLIDER_STEP).clamp(0, 100);
+                self.state.monitor_status.volume = next;
+                self.plugins.set_volume(next);
+            }
+            3 => {
+                let len = self.state.monitor_status.inputs.len();
+                if len > 0 {
+                    self.state.monitor_cursor_input =
+                        (self.state.monitor_cursor_input as i32 + delta).rem_euclid(len as i32) as usize;
+                }
+            }
+            4 => {
+                let len = self.state.monitor_status.presets.len();
+                if len > 0 {
+                    self.state.monitor_cursor_preset =
+                        (self.state.monitor_cursor_preset as i32 + delta).rem_euclid(len as i32) as usize;
+                }
+            }
+            5 => {
+                self.state.monitor_cursor_kvm =
+                    (self.state.monitor_cursor_kvm as i32 + delta).rem_euclid(2) as usize;
+            }
+            _ => {
+                self.state.monitor_cursor_layout =
+                    (self.state.monitor_cursor_layout as i32 + delta).rem_euclid(4) as usize;
+            }
+        }
+        self.force_dirty = true;
+    }
+
     fn sync_scroll(&mut self) {
         if self.state.selected_index < self.state.scroll_offset {
             self.state.scroll_offset = self.state.selected_index;
@@ -419,15 +490,33 @@ impl LumaApp {
     fn execute_action(&mut self, action: ActionKind) {
         if self.state.mode == UiMode::MonitorControl {
             match action {
-                ActionKind::Primary => {
-                    self.plugins.apply_layout(self.state.monitor_status.active_layout);
-                    self.set_toast("Applied window layout");
-                }
+                ActionKind::Primary => match self.state.monitor_focus {
+                    Some(3) => {
+                        self.plugins.set_input(self.state.monitor_cursor_input);
+                        self.state.monitor_status = self.plugins.monitor_snapshot();
+                        self.force_dirty = true;
+                    }
+                    Some(4) => {
+                        self.plugins.set_preset(self.state.monitor_cursor_preset);
+                        self.state.monitor_status = self.plugins.monitor_snapshot();
+                        self.force_dirty = true;
+                    }
+                    Some(5) => {
+                        self.set_toast("KVM switching is opt-in via monitor_profiles.toml");
+                    }
+                    Some(6) | None => {
+                        self.plugins.apply_layout(self.state.monitor_cursor_layout);
+                        self.state.monitor_status.active_layout = self.state.monitor_cursor_layout;
+                        self.set_toast("Applied window layout");
+                    }
+                    Some(0..=2) => {
+                        // Focused slider already adjusts live via Left/Right; step to next control on Enter.
+                        self.set_monitor_focus(self.state.monitor_focus.map(|i| (i + 1) % 7));
+                    }
+                    _ => {}
+                },
                 ActionKind::Adjust(delta) => {
-                    let next = (self.state.monitor_status.brightness + delta * SLIDER_STEP).clamp(0, 100);
-                    self.state.monitor_status.brightness = next;
-                    self.plugins.set_brightness(next);
-                    self.force_dirty = true;
+                    self.adjust_monitor_control(delta);
                 }
                 _ => {}
             }
@@ -687,7 +776,17 @@ impl WindowCallbacks for LumaApp {
             }
             WindowCommand::MoveSelection(delta) => {
                 self.cancel_hold_delete(false);
-                if self.state.mode == UiMode::ActionDrawer {
+                if self.state.mode == UiMode::MonitorControl {
+                    let next = match (self.state.monitor_focus, delta >= 0) {
+                        (None, true) => Some(0),
+                        (None, false) => None,
+                        (Some(0), false) => None,
+                        (Some(i), false) => Some(i - 1),
+                        (Some(i), true) => Some((i + 1).min(6)),
+                    };
+                    self.set_monitor_focus(next);
+                    return;
+                } else if self.state.mode == UiMode::ActionDrawer {
                     let count = self
                         .state
                         .results
@@ -715,10 +814,7 @@ impl WindowCallbacks for LumaApp {
             }
             WindowCommand::AdjustHorizontal(delta) => {
                 if self.state.mode == UiMode::MonitorControl {
-                    let next = (self.state.monitor_status.brightness + delta * SLIDER_STEP).clamp(0, 100);
-                    self.state.monitor_status.brightness = next;
-                    self.plugins.set_brightness(next);
-                    self.force_dirty = true;
+                    self.adjust_monitor_control(delta);
                 } else if let Some(item) = self.state.results.get(self.state.selected_index).cloned() {
                     if let Some(crate::core::InlineControl::Slider { .. }) = item.inline_control {
                         let out = self.plugins.execute(&item.plugin_id, &item.id, ActionKind::Adjust(delta));
@@ -734,6 +830,7 @@ impl WindowCallbacks for LumaApp {
                 self.state.active_category = cat;
                 if cat == Category::Monitor {
                     self.set_mode(UiMode::MonitorControl);
+                    self.set_monitor_focus(None);
                 } else if cat == Category::Clipboard {
                     self.set_mode(UiMode::Clipboard);
                     self.recompute_results();
@@ -749,7 +846,13 @@ impl WindowCallbacks for LumaApp {
             }
             WindowCommand::ToggleActionDrawer => {
                 self.cancel_hold_delete(false);
-                if self.state.mode == UiMode::ActionDrawer {
+                if self.state.mode == UiMode::MonitorControl {
+                    let next = match self.state.monitor_focus {
+                        None => Some(0),
+                        Some(i) => Some((i + 1) % 7),
+                    };
+                    self.set_monitor_focus(next);
+                } else if self.state.mode == UiMode::ActionDrawer {
                     self.set_mode(UiMode::Search);
                 } else if self
                     .state
@@ -799,6 +902,11 @@ impl WindowCallbacks for LumaApp {
                 self.cancel_hold_delete(false);
                 if self.state.mode == UiMode::ActionDrawer {
                     self.set_mode(UiMode::Search);
+                } else if self.state.mode == UiMode::MonitorControl
+                    && self.state.monitor_focus.is_some()
+                    && self.state.query.is_empty()
+                {
+                    self.set_monitor_focus(None);
                 } else if matches!(self.state.mode, UiMode::MonitorControl | UiMode::Settings | UiMode::Clipboard)
                     || !self.state.query.is_empty()
                     || self.state.active_category != Category::All
@@ -861,6 +969,8 @@ impl WindowCallbacks for LumaApp {
         if HitLayout::contains(self.hit_layout.search_bar, x_dp, y_dp) {
             if self.state.mode == UiMode::ActionDrawer {
                 self.set_mode(UiMode::Search);
+            } else if self.state.mode == UiMode::MonitorControl {
+                self.set_monitor_focus(None);
             }
             if double && !self.state.query.is_empty() {
                 select_all_hwnd_input(self.hwnd);
@@ -890,6 +1000,7 @@ impl WindowCallbacks for LumaApp {
         }
         if self.state.mode == UiMode::MonitorControl {
             if let Some((idx, norm)) = self.hit_layout.hit_monitor_slider(x_dp, y_dp) {
+                self.set_monitor_focus(Some(idx));
                 self.dragging_slider = Some(idx);
                 let val = (norm * 100.0).round() as i32;
                 match idx {
@@ -909,29 +1020,55 @@ impl WindowCallbacks for LumaApp {
                 self.force_dirty = true;
                 return;
             }
-            for (i, r) in &self.hit_layout.monitor_inputs {
+            if let Some(i) = self
+                .hit_layout
+                .monitor_inputs
+                .iter()
+                .find(|(_, r)| HitLayout::contains(*r, x_dp, y_dp))
+                .map(|(i, _)| *i)
+            {
+                self.set_monitor_focus(Some(3));
+                self.state.monitor_cursor_input = i;
+                self.plugins.set_input(i);
+                self.state.monitor_status = self.plugins.monitor_snapshot();
+                self.force_dirty = true;
+                return;
+            }
+            if let Some(i) = self
+                .hit_layout
+                .monitor_presets
+                .iter()
+                .find(|(_, r)| HitLayout::contains(*r, x_dp, y_dp))
+                .map(|(i, _)| *i)
+            {
+                self.set_monitor_focus(Some(4));
+                self.state.monitor_cursor_preset = i;
+                self.plugins.set_preset(i);
+                self.state.monitor_status = self.plugins.monitor_snapshot();
+                self.force_dirty = true;
+                return;
+            }
+            for (i, r) in self.hit_layout.monitor_kvm.iter().enumerate() {
                 if HitLayout::contains(*r, x_dp, y_dp) {
-                    self.plugins.set_input(*i);
-                    self.state.monitor_status = self.plugins.monitor_snapshot();
-                    self.force_dirty = true;
+                    self.set_monitor_focus(Some(5));
+                    self.state.monitor_cursor_kvm = i;
+                    self.set_toast("KVM switching is opt-in via monitor_profiles.toml");
                     return;
                 }
             }
-            for (i, r) in &self.hit_layout.monitor_presets {
-                if HitLayout::contains(*r, x_dp, y_dp) {
-                    self.plugins.set_preset(*i);
-                    self.state.monitor_status = self.plugins.monitor_snapshot();
-                    self.force_dirty = true;
-                    return;
-                }
-            }
-            for (i, r) in &self.hit_layout.monitor_layouts {
-                if HitLayout::contains(*r, x_dp, y_dp) {
-                    self.state.monitor_status.active_layout = *i;
-                    self.plugins.apply_layout(*i);
-                    self.set_toast("Layout applied");
-                    return;
-                }
+            if let Some(i) = self
+                .hit_layout
+                .monitor_layouts
+                .iter()
+                .find(|(_, r)| HitLayout::contains(*r, x_dp, y_dp))
+                .map(|(i, _)| *i)
+            {
+                self.set_monitor_focus(Some(6));
+                self.state.monitor_cursor_layout = i;
+                self.state.monitor_status.active_layout = i;
+                self.plugins.apply_layout(i);
+                self.set_toast("Layout applied");
+                return;
             }
             return;
         }
@@ -1012,6 +1149,16 @@ impl WindowCallbacks for LumaApp {
                     && !hold.via_mouse
                 {
                     self.cancel_hold_delete(true);
+                }
+            }
+            WM_APP_SHIFT_TAB => {
+                if self.state.mode == UiMode::MonitorControl {
+                    let next = match self.state.monitor_focus {
+                        None => Some(6),
+                        Some(0) => None,
+                        Some(i) => Some(i - 1),
+                    };
+                    self.set_monitor_focus(next);
                 }
             }
             WM_APP_SELECT_CATEGORY => {

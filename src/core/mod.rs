@@ -394,6 +394,12 @@ pub struct UiState {
     pub plugin_toggles: Vec<PluginToggle>,
     pub hotkey_label: String,
     pub monitor_status: MonitorSnapshot,
+    /// Active keyboard focus slot in `MonitorControl`: `0..=2` sliders, `3` input, `4` preset, `5` KVM, `6` layout.
+    pub monitor_focus: Option<usize>,
+    pub monitor_cursor_input: usize,
+    pub monitor_cursor_preset: usize,
+    pub monitor_cursor_kvm: usize,
+    pub monitor_cursor_layout: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -476,6 +482,11 @@ impl Default for UiState {
             plugin_toggles: Vec::new(),
             hotkey_label: "Alt + Space".to_string(),
             monitor_status: MonitorSnapshot::default(),
+            monitor_focus: None,
+            monitor_cursor_input: 0,
+            monitor_cursor_preset: 0,
+            monitor_cursor_kvm: 0,
+            monitor_cursor_layout: 2,
         }
     }
 }

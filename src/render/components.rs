@@ -945,6 +945,7 @@ fn draw_preview_pane(
                 options,
                 *active_index,
                 None,
+                None,
                 D2D_RECT_F {
                     left: inner.left,
                     top: inner.top + 62.0,
@@ -1187,6 +1188,7 @@ fn draw_preview_pane(
                 layouts,
                 *active_index,
                 grid_rect,
+                None,
                 &mut hit.option_pills,
             );
             draw_preview_meta(dc, brush, formats, tokens, &item.preview_meta, inner.left, grid_rect.bottom + 14.0, inner.right, inner.bottom, alpha);
@@ -1630,14 +1632,50 @@ pub fn draw_monitor_control(
         tokens.text_muted,
     );
 
+    let rt: &ID2D1RenderTarget = dc;
     let sliders = [
         ("Brightness", mon.brightness, 0, 100),
         ("Contrast", mon.contrast, 0, 100),
         ("Audio Volume", mon.volume, 0, 100),
     ];
-    let step_y = ((li.bottom - li.top - 26.0) / 3.0).max(58.0);
-    let mut sy = li.top + 32.0;
+    let step_y = ((li.bottom - li.top - 26.0) / 3.0).max(66.0);
+    let mut sy = li.top + 28.0;
     for (i, (label, val, min, max)) in sliders.into_iter().enumerate() {
+        let is_focused = state.monitor_focus == Some(i);
+        if is_focused {
+            let focus_box = D2D_RECT_F {
+                left: li.left - 8.0,
+                top: sy - 7.0,
+                right: li.right + 8.0,
+                bottom: sy + 52.0,
+            };
+            let frr = D2D1_ROUNDED_RECT {
+                rect: focus_box,
+                radiusX: 9.0,
+                radiusY: 9.0,
+            };
+            let bg = to_d2d_color(tokens.selection_fill);
+            let bd = to_d2d_color(with_alpha(tokens.accent, 0.72));
+            let bar = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: focus_box.left + 1.0,
+                    top: focus_box.top + 10.0,
+                    right: focus_box.left + 4.0,
+                    bottom: focus_box.bottom - 10.0,
+                },
+                radiusX: 1.5,
+                radiusY: 1.5,
+            };
+            let bar_c = to_d2d_color(tokens.accent);
+            unsafe {
+                brush.SetColor(&bg);
+                rt.FillRoundedRectangle(&frr, brush);
+                brush.SetColor(&bd);
+                rt.DrawRoundedRectangle(&frr, brush, 1.25, None);
+                brush.SetColor(&bar_c);
+                rt.FillRoundedRectangle(&bar, brush);
+            }
+        }
         formats.draw_text(
             dc,
             brush,
@@ -1649,7 +1687,11 @@ pub fn draw_monitor_control(
                 right: li.right - 56.0,
                 bottom: sy + 20.0,
             },
-            tokens.text_primary,
+            if is_focused {
+                tokens.accent
+            } else {
+                tokens.text_primary
+            },
         );
         let mut vb = StackBuf::<16>::new();
         let _ = write!(vb, "{val}%");
@@ -1682,19 +1724,23 @@ pub fn draw_monitor_control(
     // Right column: Input Source, Color Preset, KVM Host, Window Snap 2x2 grid.
     draw_elevated_card(dc, brush, right_card, 12.0, tokens);
     let ri = inset_rect(right_card, 14.0, 12.0);
+    let f_input = state.monitor_focus == Some(3);
+    let f_preset = state.monitor_focus == Some(4);
+    let f_kvm = state.monitor_focus == Some(5);
+    let f_layout = state.monitor_focus == Some(6);
 
     formats.draw_text(
         dc,
         brush,
         &formats.section,
-        "INPUT SOURCE",
+        if f_input { "▸ INPUT SOURCE" } else { "INPUT SOURCE" },
         D2D_RECT_F {
             left: ri.left,
             top: ri.top,
             right: ri.right,
             bottom: ri.top + 15.0,
         },
-        tokens.text_muted,
+        if f_input { tokens.accent } else { tokens.text_muted },
     );
     draw_segmented_group(
         dc,
@@ -1704,6 +1750,7 @@ pub fn draw_monitor_control(
         &mon.inputs,
         mon.active_input,
         mon.pending_input,
+        f_input.then_some(state.monitor_cursor_input),
         D2D_RECT_F {
             left: ri.left,
             top: ri.top + 18.0,
@@ -1717,14 +1764,14 @@ pub fn draw_monitor_control(
         dc,
         brush,
         &formats.section,
-        "COLOR PRESET",
+        if f_preset { "▸ COLOR PRESET" } else { "COLOR PRESET" },
         D2D_RECT_F {
             left: ri.left,
             top: ri.top + 52.0,
             right: ri.right,
             bottom: ri.top + 67.0,
         },
-        tokens.text_muted,
+        if f_preset { tokens.accent } else { tokens.text_muted },
     );
     draw_segmented_group(
         dc,
@@ -1734,6 +1781,7 @@ pub fn draw_monitor_control(
         &mon.presets,
         mon.active_preset,
         mon.pending_preset,
+        f_preset.then_some(state.monitor_cursor_preset),
         D2D_RECT_F {
             left: ri.left,
             top: ri.top + 70.0,
@@ -1749,14 +1797,14 @@ pub fn draw_monitor_control(
         dc,
         brush,
         &formats.section,
-        "KVM HOST",
+        if f_kvm { "▸ KVM HOST" } else { "KVM HOST" },
         D2D_RECT_F {
             left: ri.left,
             top: kvm_y,
-            right: ri.left + 84.0,
+            right: ri.left + 92.0,
             bottom: kvm_y + 24.0,
         },
-        tokens.text_muted,
+        if f_kvm { tokens.accent } else { tokens.text_muted },
     );
     let kvm_w = 78.0;
     let kvm_right = ri.right;
@@ -1770,6 +1818,7 @@ pub fn draw_monitor_control(
         };
         hit.monitor_kvm[idx] = kr;
         let active = mon.active_kvm == idx;
+        let focused = f_kvm && state.monitor_cursor_kvm == idx;
         draw_pill(
             dc,
             brush,
@@ -1781,18 +1830,32 @@ pub fn draw_monitor_control(
             } else {
                 tokens.keycap_fill
             },
-            if active {
+            if focused {
+                tokens.accent
+            } else if active {
                 with_alpha(tokens.accent, 0.40)
             } else {
                 tokens.keycap_border
             },
-            if active {
+            if active || focused {
                 tokens.accent
             } else {
                 tokens.text_secondary
             },
             8.0,
         );
+        if focused {
+            let rr = D2D1_ROUNDED_RECT {
+                rect: kr,
+                radiusX: 8.0,
+                radiusY: 8.0,
+            };
+            let fc = to_d2d_color(tokens.accent);
+            unsafe {
+                brush.SetColor(&fc);
+                rt.DrawRoundedRectangle(&rr, brush, 1.4, None);
+            }
+        }
     }
 
     // Window Snap 2x2 wireframe cards.
@@ -1801,14 +1864,14 @@ pub fn draw_monitor_control(
         dc,
         brush,
         &formats.section,
-        "WINDOW SNAP",
+        if f_layout { "▸ WINDOW SNAP" } else { "WINDOW SNAP" },
         D2D_RECT_F {
             left: ri.left,
             top: snap_label_y,
             right: ri.right,
             bottom: snap_label_y + 15.0,
         },
-        tokens.text_muted,
+        if f_layout { tokens.accent } else { tokens.text_muted },
     );
     let snap_rect = D2D_RECT_F {
         left: ri.left,
@@ -1824,6 +1887,7 @@ pub fn draw_monitor_control(
         &DEFAULT_SNAP_LAYOUTS,
         mon.active_layout,
         snap_rect,
+        f_layout.then_some(state.monitor_cursor_layout),
         &mut hit.monitor_layouts,
     );
 
@@ -2049,7 +2113,7 @@ pub fn draw_footer(
 
     let items: &[(&str, &str)] = match state.mode {
         UiMode::ActionDrawer => &[("↵", "Run"), ("Tab", "Back"), ("Esc", "Close")],
-        UiMode::MonitorControl => &[("←/→", "Filter"), ("Alt+←/→", "Adjust"), ("Esc", "Clear")],
+        UiMode::MonitorControl => &[("Tab/↑↓", "Focus"), ("←/→", "Adjust"), ("↵", "Apply"), ("Esc", "Back")],
         UiMode::Settings => &[("Space", "Toggle"), ("Ctrl+,", "Settings"), ("Esc", "Clear")],
         _ => &[("↵", "Open"), ("←/→", "Filter"), ("Tab", "Actions"), ("Esc", "Close")],
     };
@@ -2275,6 +2339,7 @@ fn draw_segmented_group(
     options: &[String],
     active_index: usize,
     pending_index: Option<usize>,
+    focused_index: Option<usize>,
     rect: D2D_RECT_F,
     out_rects: &mut Vec<(usize, D2D_RECT_F)>,
 ) {
@@ -2288,12 +2353,16 @@ fn draw_segmented_group(
         radiusY: 8.0,
     };
     let outer_bg = to_d2d_color(tokens.keycap_fill);
-    let outer_bd = to_d2d_color(tokens.divider);
+    let outer_bd = to_d2d_color(if focused_index.is_some() {
+        with_alpha(tokens.accent, 0.55)
+    } else {
+        tokens.divider
+    });
     unsafe {
         brush.SetColor(&outer_bg);
         rt.FillRoundedRectangle(&outer_rr, brush);
         brush.SetColor(&outer_bd);
-        rt.DrawRoundedRectangle(&outer_rr, brush, 0.75, None);
+        rt.DrawRoundedRectangle(&outer_rr, brush, if focused_index.is_some() { 1.1 } else { 0.75 }, None);
     }
 
     let pad = 2.5;
@@ -2308,7 +2377,8 @@ fn draw_segmented_group(
         out_rects.push((idx, cr));
         let is_active = idx == active_index;
         let is_pending = pending_index == Some(idx) && !is_active;
-        if is_active || is_pending {
+        let is_focused = focused_index == Some(idx);
+        if is_active || is_pending || is_focused {
             let rr = D2D1_ROUNDED_RECT {
                 rect: cr,
                 radiusX: 6.0,
@@ -2316,10 +2386,14 @@ fn draw_segmented_group(
             };
             let bg = to_d2d_color(if is_pending {
                 with_alpha(tokens.warning, 0.18)
-            } else {
+            } else if is_active {
                 tokens.accent_soft
+            } else {
+                Color::rgba(255, 255, 255, if tokens.is_dark { 0.06 } else { 0.45 })
             });
-            let bd = to_d2d_color(if is_pending {
+            let bd = to_d2d_color(if is_focused {
+                tokens.accent
+            } else if is_pending {
                 with_alpha(tokens.warning, 0.55)
             } else {
                 with_alpha(tokens.accent, 0.36)
@@ -2328,7 +2402,7 @@ fn draw_segmented_group(
                 brush.SetColor(&bg);
                 rt.FillRoundedRectangle(&rr, brush);
                 brush.SetColor(&bd);
-                rt.DrawRoundedRectangle(&rr, brush, 0.75, None);
+                rt.DrawRoundedRectangle(&rr, brush, if is_focused { 1.4 } else { 0.75 }, None);
             }
         }
         formats.draw_text_center(
@@ -2339,7 +2413,7 @@ fn draw_segmented_group(
             cr,
             if is_pending {
                 tokens.warning
-            } else if is_active {
+            } else if is_active || is_focused {
                 tokens.accent
             } else {
                 tokens.text_secondary
@@ -2357,6 +2431,7 @@ fn draw_layout_grid(
     layouts: &[LayoutOption],
     active_index: usize,
     rect: D2D_RECT_F,
+    focused_index: Option<usize>,
     out_rects: &mut Vec<(usize, D2D_RECT_F)>,
 ) {
     let rt: &ID2D1RenderTarget = dc;
@@ -2378,17 +2453,20 @@ fn draw_layout_grid(
         out_rects.push((idx, card));
 
         let active = idx == active_index;
+        let focused = focused_index == Some(idx);
         let rr = D2D1_ROUNDED_RECT {
             rect: card,
             radiusX: 8.0,
             radiusY: 8.0,
         };
-        let bg = to_d2d_color(if active {
+        let bg = to_d2d_color(if active || focused {
             tokens.accent_soft
         } else {
             tokens.keycap_fill
         });
-        let bd = to_d2d_color(if active {
+        let bd = to_d2d_color(if focused {
+            tokens.accent
+        } else if active {
             with_alpha(tokens.accent, 0.55)
         } else {
             tokens.divider
@@ -2397,7 +2475,7 @@ fn draw_layout_grid(
             brush.SetColor(&bg);
             rt.FillRoundedRectangle(&rr, brush);
             brush.SetColor(&bd);
-            rt.DrawRoundedRectangle(&rr, brush, if active { 1.25 } else { 0.75 }, None);
+            rt.DrawRoundedRectangle(&rr, brush, if focused { 1.75 } else if active { 1.25 } else { 0.75 }, None);
         }
 
         // Minimalist wireframe monitor panes with generous vertical aspect ratio.
