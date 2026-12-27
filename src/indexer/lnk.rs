@@ -249,7 +249,18 @@ fn read_link_icon_path(link: &IShellLinkW) -> Option<String> {
 }
 
 fn clean_target_path(s: &str) -> String {
-    s.trim().trim_matches('"').to_string()
+    let trimmed = s.trim().trim_matches('"');
+    if trimmed.to_ascii_lowercase().starts_with("shell:") {
+        return trimmed.to_string();
+    }
+    let normalized = trimmed.replace('/', "\\");
+    // Strip trailing icon-index suffix like `,0` if present.
+    if let Some((base, idx)) = normalized.rsplit_once(',') {
+        if !idx.is_empty() && idx.chars().all(|c| c.is_ascii_digit() || c == '-') {
+            return base.trim().to_string();
+        }
+    }
+    normalized
 }
 
 /// Discovers Start Menu Programs directories (per-user and machine-wide).

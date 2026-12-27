@@ -242,23 +242,24 @@ fn merge_and_dedup(
     let mut seen_targets: HashSet<String> = HashSet::new();
     let mut seen_names: HashSet<String> = HashSet::new();
 
-    for group in [lnk_entries, app_path_entries, apps_folder_entries, path_bin_entries] {
+    // Prefer Start Menu .lnk and modern shell:AppsFolder (Store/MSIX) over legacy App Paths stubs.
+    for group in [lnk_entries, apps_folder_entries, app_path_entries, path_bin_entries] {
         for entry in group {
             let target_key = entry.target.trim().to_ascii_lowercase();
-            let name_key = entry.search_key.clone();
+            let compact_name = compact_name_key(&entry.search_key);
 
             if !target_key.is_empty() && !seen_targets.insert(target_key) {
                 continue;
             }
-            if entry.kind != AppKind::Executable && !seen_names.insert(name_key.clone()) {
+            if entry.kind != AppKind::Executable && !seen_names.insert(compact_name.clone()) {
                 continue;
             }
             // Also avoid duplicating an executable whose name already exists as a primary app.
-            if entry.kind == AppKind::Executable && seen_names.contains(&name_key) {
+            if entry.kind == AppKind::Executable && seen_names.contains(&compact_name) {
                 continue;
             }
             if entry.kind == AppKind::Executable {
-                seen_names.insert(name_key);
+                seen_names.insert(compact_name);
             }
             entries.push(entry);
         }
@@ -271,6 +272,13 @@ fn merge_and_dedup(
         broken_shortcuts,
         generation,
     }
+}
+
+fn compact_name_key(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
 }
 
 fn find_recovery_target<'a>(
@@ -535,6 +543,38 @@ mod tests {
         assert_eq!(snap.entries.len(), 1);
         assert_eq!(snap.entries[0].kind, AppKind::AppPath);
         assert!(snap.entries[0].target.ends_with("brave.exe"));
+    }
+
+    #[test]
+    fn deduplicates_snipping_tool_uwp_over_app_path() {
+        let uwp = build_app_entry(
+            "uwp:microsoft.screensketch!app".into(),
+            "Snipping Tool".into(),
+            "Microsoft Store App".into(),
+            "shell:AppsFolder\\Microsoft.ScreenSketch!App".into(),
+            None,
+            None,
+            Some("Microsoft.ScreenSketch!App".into()),
+            None,
+            AppKind::Uwp,
+            None,
+        );
+        let app_path = build_app_entry(
+            "apppath:snippingtool".into(),
+            "SnippingTool".into(),
+            "Installed App".into(),
+            "C:\\Windows\\System32\\SnippingTool.exe".into(),
+            None,
+            None,
+            None,
+            None,
+            AppKind::AppPath,
+            None,
+        );
+        let snap = merge_and_dedup(vec![], vec![app_path], vec![uwp], vec![], 0, 1);
+        assert_eq!(snap.entries.len(), 1);
+        assert_eq!(snap.entries[0].kind, AppKind::Uwp);
+        assert_eq!(snap.entries[0].name, "Snipping Tool");
     }
 
     #[test]

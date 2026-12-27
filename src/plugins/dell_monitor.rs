@@ -116,14 +116,14 @@ struct PendingCommands {
     brightness: Option<(i32, Instant)>,
     contrast: Option<(i32, Instant)>,
     volume: Option<(i32, Instant)>,
-    input: Option<usize>,
-    preset: Option<usize>,
+    input: Option<(usize, Instant)>,
+    preset: Option<(usize, Instant)>,
     shutdown: bool,
 }
 
 impl PendingCommands {
     fn next_wait(&self) -> Option<Duration> {
-        if self.shutdown || self.refresh || self.input.is_some() || self.preset.is_some() {
+        if self.shutdown || self.refresh {
             return Some(Duration::ZERO);
         }
         let now = Instant::now();
@@ -136,9 +136,21 @@ impl PendingCommands {
                 });
             }
         }
+        for slot in [self.input, self.preset] {
+            if let Some((_, deadline)) = slot {
+                earliest = Some(match earliest {
+                    Some(prev) => prev.min(deadline),
+                    None => deadline,
+                });
+            }
+        }
         earliest.map(|d| d.saturating_duration_since(now))
     }
 }
+
+const OPTION_DEBOUNCE_MS: u64 = 150;
+const PRESET_SETTLE_MS: u64 = 120;
+const INPUT_SETTLE_MS: u64 = 180;
 
 struct ReadyBatch {
     refresh: bool,
@@ -205,12 +217,14 @@ impl DellMonitorPlugin {
             contrast: 75,
             volume: 50,
             active_input: 0,
+            pending_input: None,
             inputs: initial_profile
                 .inputs
                 .iter()
                 .map(|i| i.label.clone())
                 .collect(),
             active_preset: 0,
+            pending_preset: None,
             presets: initial_profile
                 .presets
                 .iter()
@@ -343,49 +357,67 @@ impl DellMonitorPlugin {
     }
 
     pub fn set_input(&self, idx: usize) {
-        let valid = self
+        let label = self
             .snapshot
             .lock()
-            .map(|mut s| {
-                if idx < s.inputs.len() {
-                    s.active_input = idx;
-                    true
-                } else {
-                    false
+            .ok()
+            .and_then(|mut s| {
+                let lbl = s.inputs.get(idx)?.clone();
+                if s.active_input == idx && s.pending_input.is_none() {
+                    return None;
                 }
-            })
-            .unwrap_or(false);
-        if !valid || self.probe_only {
+                if self.probe_only {
+                    s.pending_input = None;
+                    s.status_text = format!("Read-only · cannot switch to {lbl}");
+                    return None;
+                }
+                s.pending_input = Some(idx);
+                s.status_text = format!("Applying {lbl}…");
+                Some(lbl)
+            });
+        let Some(_lbl) = label else {
+            post_monitor_state(self.notify_hwnd.load(Ordering::Relaxed));
             return;
-        }
+        };
+        let deadline = Instant::now() + Duration::from_millis(OPTION_DEBOUNCE_MS);
         let (lock, cvar) = &*self.queue;
         if let Ok(mut q) = lock.lock() {
-            q.input = Some(idx);
+            q.input = Some((idx, deadline));
             cvar.notify_one();
         }
+        post_monitor_state(self.notify_hwnd.load(Ordering::Relaxed));
     }
 
     pub fn set_preset(&self, idx: usize) {
-        let valid = self
+        let label = self
             .snapshot
             .lock()
-            .map(|mut s| {
-                if idx < s.presets.len() {
-                    s.active_preset = idx;
-                    true
-                } else {
-                    false
+            .ok()
+            .and_then(|mut s| {
+                let lbl = s.presets.get(idx)?.clone();
+                if s.active_preset == idx && s.pending_preset.is_none() {
+                    return None;
                 }
-            })
-            .unwrap_or(false);
-        if !valid || self.probe_only {
+                if self.probe_only {
+                    s.pending_preset = None;
+                    s.status_text = format!("Read-only · cannot switch to {lbl}");
+                    return None;
+                }
+                s.pending_preset = Some(idx);
+                s.status_text = format!("Applying {lbl}…");
+                Some(lbl)
+            });
+        let Some(_lbl) = label else {
+            post_monitor_state(self.notify_hwnd.load(Ordering::Relaxed));
             return;
-        }
+        };
+        let deadline = Instant::now() + Duration::from_millis(OPTION_DEBOUNCE_MS);
         let (lock, cvar) = &*self.queue;
         if let Ok(mut q) = lock.lock() {
-            q.preset = Some(idx);
+            q.preset = Some((idx, deadline));
             cvar.notify_one();
         }
+        post_monitor_state(self.notify_hwnd.load(Ordering::Relaxed));
     }
 
     /// Apply a pure Win32 Easy Arrange layout to visible top-level windows on the active monitor.
@@ -931,7 +963,17 @@ fn ddc_worker_loop(
             }
 
             let now = Instant::now();
-            let take_due = |slot: &mut Option<(i32, Instant)>| -> Option<i32> {
+            let take_due_i32 = |slot: &mut Option<(i32, Instant)>| -> Option<i32> {
+                if let Some((v, deadline)) = *slot
+                    && deadline <= now
+                {
+                    *slot = None;
+                    Some(v)
+                } else {
+                    None
+                }
+            };
+            let take_due_usize = |slot: &mut Option<(usize, Instant)>| -> Option<usize> {
                 if let Some((v, deadline)) = *slot
                     && deadline <= now
                 {
@@ -943,11 +985,11 @@ fn ddc_worker_loop(
             };
 
             let refresh = std::mem::take(&mut q.refresh);
-            let brightness = take_due(&mut q.brightness);
-            let contrast = take_due(&mut q.contrast);
-            let volume = take_due(&mut q.volume);
-            let input = q.input.take();
-            let preset = q.preset.take();
+            let brightness = take_due_i32(&mut q.brightness);
+            let contrast = take_due_i32(&mut q.contrast);
+            let volume = take_due_i32(&mut q.volume);
+            let input = take_due_usize(&mut q.input);
+            let preset = take_due_usize(&mut q.preset);
             ReadyBatch {
                 refresh,
                 brightness,
@@ -975,6 +1017,8 @@ fn ddc_worker_loop(
         let Some(mon) = discover_target_monitor(&profiles) else {
             if let Ok(mut s) = snapshot.lock() {
                 s.connected = false;
+                s.pending_input = None;
+                s.pending_preset = None;
                 s.status_text = "No DDC/CI monitor detected".to_string();
             }
             post_monitor_state(notify_hwnd.load(Ordering::Relaxed));
@@ -1005,44 +1049,139 @@ fn ddc_worker_loop(
             *ap = prof.clone();
         }
 
-        // Strict read-before-write updates (NEVER run when `probe_only == true`).
-        let mut last_err: Option<u32> = None;
+        // Targeted read-before-write updates with confirm-before-highlight (no 11-VCP storm!).
+        if batch.refresh {
+            probe_and_publish(&mon, &prof, &snapshot, &meta, probe_only, None, &mut last_io);
+            post_monitor_state(notify_hwnd.load(Ordering::Relaxed));
+        }
+
         if !probe_only {
             if let Some(target) = batch.brightness {
-                if let Err(e) = write_continuous_safe(mon.hphys, VCP_BRIGHTNESS, target as u32, &prof, probe_only, &mut last_io) {
-                    last_err = Some(e);
+                let res = write_continuous_safe(mon.hphys, VCP_BRIGHTNESS, target as u32, &prof, probe_only, &mut last_io);
+                if let Ok(mut s) = snapshot.lock() {
+                    match res {
+                        Ok(()) => {
+                            s.connected = true;
+                            s.brightness = target;
+                            s.status_text = format!("Brightness · {target}%");
+                        }
+                        Err(e) => s.status_text = format!("Brightness failed (0x{e:08X})"),
+                    }
                 }
+                post_monitor_state(notify_hwnd.load(Ordering::Relaxed));
             }
             if let Some(target) = batch.contrast {
-                if let Err(e) = write_continuous_safe(mon.hphys, VCP_CONTRAST, target as u32, &prof, probe_only, &mut last_io) {
-                    last_err = Some(e);
+                let res = write_continuous_safe(mon.hphys, VCP_CONTRAST, target as u32, &prof, probe_only, &mut last_io);
+                if let Ok(mut s) = snapshot.lock() {
+                    match res {
+                        Ok(()) => {
+                            s.connected = true;
+                            s.contrast = target;
+                            s.status_text = format!("Contrast · {target}%");
+                        }
+                        Err(e) => s.status_text = format!("Contrast failed (0x{e:08X})"),
+                    }
                 }
+                post_monitor_state(notify_hwnd.load(Ordering::Relaxed));
             }
             if let Some(target) = batch.volume {
-                if let Err(e) = write_continuous_safe(mon.hphys, VCP_VOLUME, target as u32, &prof, probe_only, &mut last_io) {
-                    last_err = Some(e);
+                let res = write_continuous_safe(mon.hphys, VCP_VOLUME, target as u32, &prof, probe_only, &mut last_io);
+                if let Ok(mut s) = snapshot.lock() {
+                    match res {
+                        Ok(()) => {
+                            s.connected = true;
+                            s.volume = target;
+                            s.status_text = format!("Volume · {target}%");
+                        }
+                        Err(e) => s.status_text = format!("Volume failed (0x{e:08X})"),
+                    }
                 }
+                post_monitor_state(notify_hwnd.load(Ordering::Relaxed));
+            }
+            if let Some(idx) = batch.preset
+                && let Some(entry) = prof.presets.get(idx)
+            {
+                let res = write_preset_safe(mon.hphys, entry.code as u32, &prof, probe_only, &mut last_io);
+                let mut confirmed_idx: Option<usize> = None;
+                let status_msg = match res {
+                    Ok(()) => {
+                        thread::sleep(Duration::from_millis(PRESET_SETTLE_MS));
+                        match read_vcp_with_retry(mon.hphys, VCP_COLOR_PRESET, &prof, &mut last_io) {
+                            Ok((cur, _)) => {
+                                if let Some(pos) = prof.presets.iter().position(|p| p.code as u32 == cur) {
+                                    confirmed_idx = Some(pos);
+                                    format!("Applied {}", prof.presets[pos].label)
+                                } else {
+                                    confirmed_idx = Some(idx);
+                                    format!("Applied {}", entry.label)
+                                }
+                            }
+                            Err(_) => {
+                                confirmed_idx = Some(idx);
+                                format!("Applied {} (unconfirmed)", entry.label)
+                            }
+                        }
+                    }
+                    Err(e) => format!("Preset failed (0x{e:08X})"),
+                };
+                let still_pending_other = queue.0.lock().ok().and_then(|q| q.preset).is_some();
+                if let Ok(mut s) = snapshot.lock() {
+                    if let Some(ci) = confirmed_idx {
+                        s.connected = true;
+                        s.active_preset = ci;
+                    }
+                    if !still_pending_other {
+                        s.pending_preset = None;
+                    }
+                    s.status_text = status_msg;
+                }
+                post_monitor_state(notify_hwnd.load(Ordering::Relaxed));
             }
             if let Some(idx) = batch.input
                 && let Some(entry) = prof.inputs.get(idx)
             {
                 let code_val = (entry.code & 0xFF) as u32;
-                if let Err(e) = write_input_safe(mon.hphys, code_val, &prof, probe_only, &mut last_io) {
-                    last_err = Some(e);
+                let res = write_input_safe(mon.hphys, code_val, &prof, probe_only, &mut last_io);
+                let mut confirmed_idx: Option<usize> = None;
+                let status_msg = match res {
+                    Ok(()) => {
+                        thread::sleep(Duration::from_millis(INPUT_SETTLE_MS));
+                        match read_vcp_with_retry(mon.hphys, VCP_INPUT_SOURCE, &prof, &mut last_io) {
+                            Ok((raw_cur, _)) => {
+                                let cur = if prof.quirks.mask_vcp_60_low_byte {
+                                    raw_cur & 0xFF
+                                } else {
+                                    raw_cur
+                                };
+                                if let Some(pos) = prof.inputs.iter().position(|i| i.code as u32 == cur) {
+                                    confirmed_idx = Some(pos);
+                                    format!("Switched to {}", prof.inputs[pos].label)
+                                } else {
+                                    confirmed_idx = Some(idx);
+                                    format!("Switched to {}", entry.label)
+                                }
+                            }
+                            Err(_) => {
+                                confirmed_idx = Some(idx);
+                                format!("Switched to {} (unconfirmed)", entry.label)
+                            }
+                        }
+                    }
+                    Err(e) => format!("Input failed (0x{e:08X})"),
+                };
+                let still_pending_other = queue.0.lock().ok().and_then(|q| q.input).is_some();
+                if let Ok(mut s) = snapshot.lock() {
+                    if let Some(ci) = confirmed_idx {
+                        s.connected = true;
+                        s.active_input = ci;
+                    }
+                    if !still_pending_other {
+                        s.pending_input = None;
+                    }
+                    s.status_text = status_msg;
                 }
+                post_monitor_state(notify_hwnd.load(Ordering::Relaxed));
             }
-            if let Some(idx) = batch.preset
-                && let Some(entry) = prof.presets.get(idx)
-            {
-                if let Err(e) = write_preset_safe(mon.hphys, entry.code as u32, &prof, probe_only, &mut last_io) {
-                    last_err = Some(e);
-                }
-            }
-        }
-
-        if batch.refresh || batch.brightness.is_some() || batch.contrast.is_some() || batch.volume.is_some() || batch.input.is_some() || batch.preset.is_some() {
-            probe_and_publish(&mon, &prof, &snapshot, &meta, probe_only, last_err, &mut last_io);
-            post_monitor_state(notify_hwnd.load(Ordering::Relaxed));
         }
 
         // PhysicalMonitorGuard drops at end of loop iteration, freeing handles immediately.

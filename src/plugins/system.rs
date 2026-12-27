@@ -2,7 +2,7 @@
 
 use crate::core::{
     ActionItem, ActionKind, BuiltinIcon, Category, ExecOutcome, IconRef, LauncherPlugin,
-    QueryCtx, ResultItem,
+    QueryCtx, ResultItem, UiMode,
 };
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -78,6 +78,17 @@ struct StaticSystemCmd {
 }
 
 const STATIC_COMMANDS: &[StaticSystemCmd] = &[
+    StaticSystemCmd {
+        id: "sys:luma-settings",
+        title: "Luma Settings & Plugins",
+        subtitle: "Configure Luma plugins, hotkeys, and preferences (Ctrl+,)",
+        keywords: "luma settings plugins preferences config",
+        target: "",
+        icon: BuiltinIcon::Settings,
+        badge: "Luma",
+        can_elevate: false,
+        confirm: false,
+    },
     StaticSystemCmd {
         id: "sys:ms-sound",
         title: "Sound Settings",
@@ -465,6 +476,7 @@ impl LauncherPlugin for SystemPlugin {
         }
 
         match item_id {
+            "sys:luma-settings" => ExecOutcome::SwitchMode(UiMode::Settings),
             "sys:restart-explorer" => {
                 restart_explorer();
                 ExecOutcome::KeepOpen {

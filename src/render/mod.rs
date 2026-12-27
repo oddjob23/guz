@@ -133,8 +133,11 @@ impl Renderer {
         dpi_scale: f32,
         target_hz: f32,
     ) -> Result<Self> {
+        let max_h_dp = UiMode::MonitorControl
+            .target_height_dp()
+            .max(UiMode::Settings.target_height_dp());
         let max_height_px = height_px
-            .max((UiMode::Settings.target_height_dp() * dpi_scale.max(1.0)).round().max(1.0) as u32);
+            .max((max_h_dp * dpi_scale.max(1.0)).round().max(1.0) as u32);
         let surface = D2DSurface::new(hwnd, width_px, max_height_px, dpi_scale)?;
         let formats = TextFormats::new()?;
         let scale = surface.dpi_scale();
@@ -170,7 +173,10 @@ impl Renderer {
         };
         let dpi_changed = (scale - self.surface.dpi_scale()).abs() >= 0.001;
         let cap_h_px = if dpi_changed {
-            height_px.max((UiMode::Settings.target_height_dp() * scale).round().max(1.0) as u32)
+            let max_h_dp = UiMode::MonitorControl
+                .target_height_dp()
+                .max(UiMode::Settings.target_height_dp());
+            height_px.max((max_h_dp * scale).round().max(1.0) as u32)
         } else {
             height_px
         };

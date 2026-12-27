@@ -341,7 +341,7 @@ pub fn draw_search_bar(
     }
 
     // Crisp solid accent caret aligned to the exact UTF-8 caret byte offset.
-    if !has_selection {
+    if !has_selection && state.caret_visible {
         let caret_x = text_rect.left
             + formats
                 .measure_text_width(&state.query[..caret_byte], &formats.query)
@@ -943,6 +943,7 @@ fn draw_preview_pane(
                 tokens,
                 options,
                 *active_index,
+                None,
                 D2D_RECT_F {
                     left: inner.left,
                     top: inner.top + 62.0,
@@ -1646,7 +1647,7 @@ pub fn draw_monitor_control(
             left: ri.left,
             top: ri.top,
             right: ri.right,
-            bottom: ri.top + 16.0,
+            bottom: ri.top + 15.0,
         },
         tokens.text_muted,
     );
@@ -1657,11 +1658,12 @@ pub fn draw_monitor_control(
         tokens,
         &mon.inputs,
         mon.active_input,
+        mon.pending_input,
         D2D_RECT_F {
             left: ri.left,
-            top: ri.top + 20.0,
+            top: ri.top + 18.0,
             right: ri.right,
-            bottom: ri.top + 48.0,
+            bottom: ri.top + 44.0,
         },
         &mut hit.monitor_inputs,
     );
@@ -1673,9 +1675,9 @@ pub fn draw_monitor_control(
         "COLOR PRESET",
         D2D_RECT_F {
             left: ri.left,
-            top: ri.top + 56.0,
+            top: ri.top + 52.0,
             right: ri.right,
-            bottom: ri.top + 72.0,
+            bottom: ri.top + 67.0,
         },
         tokens.text_muted,
     );
@@ -1686,17 +1688,18 @@ pub fn draw_monitor_control(
         tokens,
         &mon.presets,
         mon.active_preset,
+        mon.pending_preset,
         D2D_RECT_F {
             left: ri.left,
-            top: ri.top + 76.0,
+            top: ri.top + 70.0,
             right: ri.right,
-            bottom: ri.top + 104.0,
+            bottom: ri.top + 96.0,
         },
         &mut hit.monitor_presets,
     );
 
     // KVM host row.
-    let kvm_y = ri.top + 114.0;
+    let kvm_y = ri.top + 106.0;
     formats.draw_text(
         dc,
         brush,
@@ -1748,7 +1751,7 @@ pub fn draw_monitor_control(
     }
 
     // Window Snap 2x2 wireframe cards.
-    let snap_label_y = kvm_y + 34.0;
+    let snap_label_y = kvm_y + 32.0;
     formats.draw_text(
         dc,
         brush,
@@ -1758,13 +1761,13 @@ pub fn draw_monitor_control(
             left: ri.left,
             top: snap_label_y,
             right: ri.right,
-            bottom: snap_label_y + 16.0,
+            bottom: snap_label_y + 15.0,
         },
         tokens.text_muted,
     );
     let snap_rect = D2D_RECT_F {
         left: ri.left,
-        top: snap_label_y + 20.0,
+        top: snap_label_y + 18.0,
         right: ri.right,
         bottom: ri.bottom,
     };
@@ -2001,9 +2004,9 @@ pub fn draw_footer(
 
     let items: &[(&str, &str)] = match state.mode {
         UiMode::ActionDrawer => &[("↵", "Run"), ("Tab", "Back"), ("Esc", "Close")],
-        UiMode::MonitorControl => &[("←/→", "Adjust"), ("↑/↓", "Select"), ("Esc", "Close")],
-        UiMode::Settings => &[("Space", "Toggle"), ("Esc", "Close")],
-        _ => &[("↵", "Open"), ("Tab", "Actions"), ("Esc", "Close")],
+        UiMode::MonitorControl => &[("←/→", "Filter"), ("Alt+←/→", "Adjust"), ("Esc", "Clear")],
+        UiMode::Settings => &[("Space", "Toggle"), ("Ctrl+,", "Settings"), ("Esc", "Clear")],
+        _ => &[("↵", "Open"), ("←/→", "Filter"), ("Tab", "Actions"), ("Esc", "Close")],
     };
 
     let mut x = 14.0;
@@ -2226,6 +2229,7 @@ fn draw_segmented_group(
     tokens: &ThemeTokens,
     options: &[String],
     active_index: usize,
+    pending_index: Option<usize>,
     rect: D2D_RECT_F,
     out_rects: &mut Vec<(usize, D2D_RECT_F)>,
 ) {
@@ -2257,15 +2261,24 @@ fn draw_segmented_group(
             bottom: rect.bottom - pad,
         };
         out_rects.push((idx, cr));
-        let active = idx == active_index;
-        if active {
+        let is_active = idx == active_index;
+        let is_pending = pending_index == Some(idx) && !is_active;
+        if is_active || is_pending {
             let rr = D2D1_ROUNDED_RECT {
                 rect: cr,
                 radiusX: 6.0,
                 radiusY: 6.0,
             };
-            let bg = to_d2d_color(tokens.accent_soft);
-            let bd = to_d2d_color(with_alpha(tokens.accent, 0.36));
+            let bg = to_d2d_color(if is_pending {
+                with_alpha(tokens.warning, 0.18)
+            } else {
+                tokens.accent_soft
+            });
+            let bd = to_d2d_color(if is_pending {
+                with_alpha(tokens.warning, 0.55)
+            } else {
+                with_alpha(tokens.accent, 0.36)
+            });
             unsafe {
                 brush.SetColor(&bg);
                 rt.FillRoundedRectangle(&rr, brush);
@@ -2279,7 +2292,9 @@ fn draw_segmented_group(
             &formats.badge,
             opt,
             cr,
-            if active {
+            if is_pending {
+                tokens.warning
+            } else if is_active {
                 tokens.accent
             } else {
                 tokens.text_secondary
@@ -2340,12 +2355,12 @@ fn draw_layout_grid(
             rt.DrawRoundedRectangle(&rr, brush, if active { 1.25 } else { 0.75 }, None);
         }
 
-        // Minimalist wireframe monitor panes.
+        // Minimalist wireframe monitor panes with generous vertical aspect ratio.
         let bezel = D2D_RECT_F {
             left: card.left + 10.0,
             top: card.top + 8.0,
             right: card.right - 10.0,
-            bottom: (card.bottom - 20.0).max(card.top + 22.0),
+            bottom: (card.bottom - 24.0).max(card.top + 36.0),
         };
         let bw = (bezel.right - bezel.left).max(1.0);
         let bh = (bezel.bottom - bezel.top).max(1.0);
@@ -2386,9 +2401,9 @@ fn draw_layout_grid(
             layout.label,
             D2D_RECT_F {
                 left: card.left + 4.0,
-                top: (card.bottom - 18.0).max(bezel.bottom),
+                top: (card.bottom - 20.0).max(bezel.bottom + 2.0),
                 right: card.right - 4.0,
-                bottom: card.bottom - 2.0,
+                bottom: card.bottom - 4.0,
             },
             if active {
                 tokens.accent

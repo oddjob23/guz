@@ -14,14 +14,16 @@ use std::thread::{self, JoinHandle};
 
 use windows::Win32::Foundation::{HWND, LPARAM, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits,
-    GetObjectW, HBITMAP, HGDIOBJ, ReleaseDC,
+    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, GetObjectW, HBITMAP, HGDIOBJ,
+    ReleaseDC, SelectObject,
 };
+use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
 use windows::Win32::UI::Shell::{
-    IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
-    SIIGBF_RESIZETOFIT,
+    IShellItemImageFactory, SHCreateItemFromParsingName, SHFILEINFOW, SHGFI_ICON,
+    SHGFI_LARGEICON, SHGetFileInfoW, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT,
 };
-use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+use windows::Win32::UI::WindowsAndMessaging::{DI_NORMAL, DestroyIcon, DrawIconEx, HICON, PostMessageW};
 use windows::core::PCWSTR;
 
 use crate::core::WM_APP_ICON_READY;
@@ -229,9 +231,44 @@ impl Drop for BitmapGuard {
     }
 }
 
-/// Extracts a top-down premultiplied BGRA icon via `IShellItemImageFactory`.
+fn normalize_icon_path(path: &str) -> String {
+    let trimmed = path.trim().trim_matches('"');
+    if trimmed.to_ascii_lowercase().starts_with("shell:") {
+        return trimmed.to_string();
+    }
+    let normalized = trimmed.replace('/', "\\");
+    if let Some((base, idx)) = normalized.rsplit_once(',') {
+        if !idx.is_empty() && idx.chars().all(|c| c.is_ascii_digit() || c == '-') {
+            return base.trim().to_string();
+        }
+    }
+    normalized
+}
+
+struct IconGuard(HICON);
+
+impl Drop for IconGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = DestroyIcon(self.0);
+            }
+        }
+    }
+}
+
+/// Extracts a top-down premultiplied BGRA icon via `IShellItemImageFactory`
+/// with fallback to `SHGetFileInfoW` + `DrawIconEx` for `.ico` / shell edge cases.
 fn extract_icon_bgra(path: &str, size: i32) -> Option<IconTile> {
-    let wide = to_wide(path);
+    let norm = normalize_icon_path(path);
+    let wide = to_wide(&norm);
+    if let Some(tile) = extract_via_image_factory(path, &wide, size) {
+        return Some(tile);
+    }
+    extract_via_shgetfileinfo(path, &wide, size)
+}
+
+fn extract_via_image_factory(orig_key: &str, wide: &[u16], size: i32) -> Option<IconTile> {
     let factory: IShellItemImageFactory = unsafe {
         SHCreateItemFromParsingName(PCWSTR::from_raw(wide.as_ptr()), None)
     }
@@ -301,11 +338,93 @@ fn extract_icon_bgra(path: &str, size: i32) -> Option<IconTile> {
     ensure_premultiplied_bgra(&mut bgra);
 
     Some(IconTile {
-        key: path.to_string(),
+        key: orig_key.to_string(),
         width,
         height,
         bgra,
     })
+}
+
+fn extract_via_shgetfileinfo(orig_key: &str, wide: &[u16], size: i32) -> Option<IconTile> {
+    let mut shfi = SHFILEINFOW::default();
+    let res = unsafe {
+        SHGetFileInfoW(
+            PCWSTR::from_raw(wide.as_ptr()),
+            FILE_ATTRIBUTE_NORMAL,
+            Some(&mut shfi),
+            size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_LARGEICON,
+        )
+    };
+    if res == 0 || shfi.hIcon.is_invalid() {
+        return None;
+    }
+    let icon_guard = IconGuard(shfi.hIcon);
+    let dim = size.clamp(16, 128) as u32;
+
+    let mut bmi = BITMAPINFO::default();
+    bmi.bmiHeader = BITMAPINFOHEADER {
+        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: dim as i32,
+        biHeight: -(dim as i32),
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB.0,
+        ..Default::default()
+    };
+
+    unsafe {
+        let screen_dc = GetDC(None);
+        if screen_dc.is_invalid() {
+            return None;
+        }
+        let mem_dc = CreateCompatibleDC(Some(screen_dc));
+        let _ = ReleaseDC(None, screen_dc);
+        if mem_dc.is_invalid() {
+            return None;
+        }
+
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let dib = CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0);
+        let Ok(hbm) = dib else {
+            let _ = DeleteDC(mem_dc);
+            return None;
+        };
+        let _hbm_guard = BitmapGuard(hbm);
+        if bits.is_null() {
+            let _ = DeleteDC(mem_dc);
+            return None;
+        }
+
+        let byte_len = (dim as usize) * (dim as usize) * 4;
+        std::ptr::write_bytes(bits.cast::<u8>(), 0, byte_len);
+
+        let old_obj = SelectObject(mem_dc, HGDIOBJ(hbm.0));
+        let _ = DrawIconEx(
+            mem_dc,
+            0,
+            0,
+            icon_guard.0,
+            dim as i32,
+            dim as i32,
+            0,
+            None,
+            DI_NORMAL,
+        );
+        let _ = SelectObject(mem_dc, old_obj);
+
+        let mut bgra = vec![0u8; byte_len];
+        std::ptr::copy_nonoverlapping(bits.cast::<u8>(), bgra.as_mut_ptr(), byte_len);
+        let _ = DeleteDC(mem_dc);
+
+        ensure_premultiplied_bgra(&mut bgra);
+        Some(IconTile {
+            key: orig_key.to_string(),
+            width: dim,
+            height: dim,
+            bgra,
+        })
+    }
 }
 
 /// Ensures BGRA pixels conform to Direct2D's `PREMULTIPLIED` alpha invariant without
@@ -360,5 +479,17 @@ mod tests {
         ensure_premultiplied_bgra(&mut legacy);
         assert_eq!(legacy[3], 255);
         assert_eq!(legacy[7], 255);
+    }
+
+    #[test]
+    fn normalizes_forward_slashes_and_icon_index() {
+        assert_eq!(
+            normalize_icon_path("C:/ProgramData/Riot Games/Metadata/league_of_legends.live/league_of_legends.live.ico,0"),
+            "C:\\ProgramData\\Riot Games\\Metadata\\league_of_legends.live\\league_of_legends.live.ico"
+        );
+        assert_eq!(
+            normalize_icon_path("shell:AppsFolder\\Microsoft.ScreenSketch_8wekyb3d8bbwe!App"),
+            "shell:AppsFolder\\Microsoft.ScreenSketch_8wekyb3d8bbwe!App"
+        );
     }
 }

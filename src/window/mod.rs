@@ -29,11 +29,13 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, SetFocus, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME,
-    VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
+    VK_LEFT, VK_MENU, VK_NEXT, VK_OEM_COMMA, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB,
+    VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW,
-    GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW, IsWindow,
+    GWLP_USERDATA, GetCaretBlinkTime, GetMessageW, GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW,
+    IsWindow,
     IsWindowVisible, KillTimer, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostMessageW,
     PostQuitMessage, RegisterClassExW, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
     SWP_SHOWWINDOW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
@@ -57,6 +59,12 @@ pub const WM_APP_WAKE: u32 = 0x8012;
 /// Win32 timer ID driving calm 4 Hz refreshes while the Perf HUD is visible and idle.
 pub const TIMER_PERF_HUD: usize = 1;
 const PERF_HUD_INTERVAL_MS: u32 = 250;
+/// Win32 timer ID driving input caret blink matching system `GetCaretBlinkTime()`.
+pub const TIMER_CARET_BLINK: usize = 2;
+/// Posted internally when the caret blink timer toggles visibility.
+pub const WM_APP_CARET_BLINK: u32 = 0x8013;
+/// Emitted through `on_app_message` when `Ctrl+,` requests Luma Settings.
+pub const WM_APP_OPEN_SETTINGS: u32 = 0x8014;
 
 /// Acquires the single-instance mutex (`Local\LumaLauncherSingleInstance`).
 /// If another instance is already running, posts `WM_APP_TOGGLE_OVERLAY` to it and returns `None`.
@@ -164,6 +172,26 @@ pub fn set_perf_hud_timer(hwnd: HWND, enabled: bool) {
         } else {
             let _ = KillTimer(Some(hwnd), TIMER_PERF_HUD);
         }
+    }
+}
+
+/// Starts or stops the input caret blink timer using Windows `GetCaretBlinkTime()`.
+pub fn set_caret_blink_timer(hwnd: HWND, enabled: bool) {
+    if hwnd.is_invalid() {
+        return;
+    }
+    unsafe {
+        if !enabled {
+            let _ = KillTimer(Some(hwnd), TIMER_CARET_BLINK);
+            return;
+        }
+        let sys_ms = GetCaretBlinkTime();
+        if sys_ms == 0 || sys_ms == u32::MAX {
+            let _ = KillTimer(Some(hwnd), TIMER_CARET_BLINK);
+            return;
+        }
+        let ms = sys_ms.clamp(300, 1000);
+        let _ = SetTimer(Some(hwnd), TIMER_CARET_BLINK, ms, None);
     }
 }
 
@@ -644,6 +672,14 @@ unsafe extern "system" fn wndproc(
                 state.wake_anim.set(true);
                 return LRESULT(0);
             }
+            if wparam.0 == TIMER_CARET_BLINK {
+                state.push(PendingEvent::AppMessage(
+                    WM_APP_CARET_BLINK,
+                    WPARAM(0),
+                    LPARAM(0),
+                ));
+                return LRESULT(0);
+            }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_APP_TRAY_ICON => {
@@ -871,6 +907,14 @@ fn handle_key(hwnd: HWND, state: &HostState, vk: u16, ctrl: bool, shift: bool, a
                 state.push(PendingEvent::Command(WindowCommand::ExecuteReveal));
                 return true;
             }
+            x if x == VK_OEM_COMMA.0 => {
+                state.push(PendingEvent::AppMessage(
+                    WM_APP_OPEN_SETTINGS,
+                    WPARAM(0),
+                    LPARAM(0),
+                ));
+                return true;
+            }
             VK_V => {
                 if state.input.borrow_mut().paste_from_clipboard(hwnd) {
                     state.push_query_changed();
@@ -994,10 +1038,8 @@ fn handle_key(hwnd: HWND, state: &HostState, vk: u16, ctrl: bool, shift: bool, a
             true
         }
         x if x == VK_LEFT.0 => {
-            let prefer_adjust = !shift
-                && (state.prefer_horizontal_adjust.get() || state.input.borrow().is_empty());
-            if prefer_adjust {
-                state.push(PendingEvent::Command(WindowCommand::AdjustHorizontal(-1)));
+            if !shift && state.input.borrow().is_empty() {
+                state.push(PendingEvent::Command(WindowCommand::CycleCategory(-1)));
             } else if !state.input.borrow().is_empty()
                 && state.input.borrow_mut().move_left(shift)
             {
@@ -1006,10 +1048,8 @@ fn handle_key(hwnd: HWND, state: &HostState, vk: u16, ctrl: bool, shift: bool, a
             true
         }
         x if x == VK_RIGHT.0 => {
-            let prefer_adjust = !shift
-                && (state.prefer_horizontal_adjust.get() || state.input.borrow().is_empty());
-            if prefer_adjust {
-                state.push(PendingEvent::Command(WindowCommand::AdjustHorizontal(1)));
+            if !shift && state.input.borrow().is_empty() {
+                state.push(PendingEvent::Command(WindowCommand::CycleCategory(1)));
             } else if !state.input.borrow().is_empty()
                 && state.input.borrow_mut().move_right(shift)
             {

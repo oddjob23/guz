@@ -24,9 +24,10 @@ use crate::plugins::PluginManager;
 use crate::render::{HitLayout, Renderer};
 use crate::settings::{AppConfig, MonitorProfileConfig, ThemeMode, load_config, load_monitor_profiles, save_config};
 use crate::window::{
-    DEFAULT_WIDTH_DP, HotkeyRegistration, WM_APP_SELECT_CATEGORY, WindowCallbacks, WindowHost,
-    active_monitor_geometry, acquire_single_instance, clear_hwnd_input, dpi_scale_for_hwnd,
-    enable_per_monitor_dpi_v2, hide_hwnd, is_hwnd_visible, resize_hwnd_px, select_all_hwnd_input,
+    DEFAULT_WIDTH_DP, HotkeyRegistration, WM_APP_CARET_BLINK, WM_APP_OPEN_SETTINGS,
+    WM_APP_SELECT_CATEGORY, WindowCallbacks, WindowHost, active_monitor_geometry,
+    acquire_single_instance, clear_hwnd_input, dpi_scale_for_hwnd, enable_per_monitor_dpi_v2,
+    hide_hwnd, is_hwnd_visible, resize_hwnd_px, select_all_hwnd_input, set_caret_blink_timer,
     set_hwnd_input, set_perf_hud_timer, set_prefer_horizontal_adjust_hwnd,
     set_suppress_focus_hide_hwnd, show_hwnd_at_cursor, system_is_dark, wake_message_loop_hwnd,
 };
@@ -202,7 +203,9 @@ impl LumaApp {
         }
         self.renderer.begin_open();
         self.state.status_badge = self.plugins.status_badge();
+        self.state.caret_visible = true;
         self.recompute_results();
+        set_caret_blink_timer(self.hwnd, true);
         if self.state.show_perf_hud {
             set_perf_hud_timer(self.hwnd, true);
         }
@@ -220,6 +223,7 @@ impl LumaApp {
     }
 
     fn finish_hide(&mut self) {
+        set_caret_blink_timer(self.hwnd, false);
         set_perf_hud_timer(self.hwnd, false);
         hide_hwnd(self.hwnd);
         self.frame_tracker.pause_idle();
@@ -249,11 +253,9 @@ impl LumaApp {
             self.renderer.anim.set_target_height(next_mode.target_height_dp());
             self.renderer.anim.trigger_preview_fade();
         }
-        // Only let plain Left/Right adjust monitor sliders when the input box is empty.
-        set_prefer_horizontal_adjust_hwnd(
-            self.hwnd,
-            next_mode == UiMode::MonitorControl && trimmed.is_empty(),
-        );
+        // Keep plain Left/Right available for category pill cycling when input is empty;
+        // Alt+Left/Right always adjusts monitor sliders.
+        set_prefer_horizontal_adjust_hwnd(self.hwnd, false);
 
         self.state.results.clear();
 
@@ -559,6 +561,7 @@ impl LumaApp {
     }
 
     pub fn shutdown(&mut self) {
+        set_caret_blink_timer(self.hwnd, false);
         set_perf_hud_timer(self.hwnd, false);
         self.icons.shutdown();
         self.indexer.shutdown();
@@ -593,6 +596,8 @@ impl WindowCallbacks for LumaApp {
                 self.state.query = text;
                 self.state.caret = caret;
                 self.state.selection_anchor = anchor;
+                self.state.caret_visible = true;
+                set_caret_blink_timer(self.hwnd, true);
                 if text_changed {
                     self.recompute_results_inner(true);
                 } else {
@@ -647,10 +652,13 @@ impl WindowCallbacks for LumaApp {
                 self.state.active_category = cat;
                 if cat == Category::Monitor {
                     self.set_mode(UiMode::MonitorControl);
+                } else if cat == Category::All && self.state.query.trim().is_empty() {
+                    self.state.results.clear();
+                    self.state.total_matches = 0;
+                    self.set_mode(UiMode::Compact);
                 } else {
-                    if matches!(self.state.mode, UiMode::MonitorControl | UiMode::Settings | UiMode::ActionDrawer | UiMode::Clipboard) {
-                        self.state.mode = UiMode::Search;
-                    }
+                    self.state.mode = UiMode::Search;
+                    self.renderer.anim.set_target_height(UiMode::Search.target_height_dp());
                     self.recompute_results();
                 }
             }
@@ -813,16 +821,16 @@ impl WindowCallbacks for LumaApp {
             }
             for (i, r) in &self.hit_layout.monitor_inputs {
                 if HitLayout::contains(*r, x_dp, y_dp) {
-                    self.state.monitor_status.active_input = *i;
                     self.plugins.set_input(*i);
+                    self.state.monitor_status = self.plugins.monitor_snapshot();
                     self.force_dirty = true;
                     return;
                 }
             }
             for (i, r) in &self.hit_layout.monitor_presets {
                 if HitLayout::contains(*r, x_dp, y_dp) {
-                    self.state.monitor_status.active_preset = *i;
                     self.plugins.set_preset(*i);
+                    self.state.monitor_status = self.plugins.monitor_snapshot();
                     self.force_dirty = true;
                     return;
                 }
@@ -876,6 +884,15 @@ impl WindowCallbacks for LumaApp {
                 self.state.monitor_status = self.plugins.monitor_snapshot();
                 self.state.status_badge = self.plugins.status_badge();
                 self.force_dirty = true;
+            }
+            WM_APP_CARET_BLINK => {
+                if is_hwnd_visible(self.hwnd) && self.state.caret == self.state.selection_anchor {
+                    self.state.caret_visible = !self.state.caret_visible;
+                    self.force_dirty = true;
+                }
+            }
+            WM_APP_OPEN_SETTINGS => {
+                self.set_mode(UiMode::Settings);
             }
             WM_APP_SELECT_CATEGORY => {
                 if let Some(&cat) = Category::PILLS.get(wparam.0) {
@@ -944,7 +961,10 @@ pub(crate) fn resolve_mode_for_query(
     current_mode: UiMode,
     text_changed: bool,
 ) -> (UiMode, Category) {
-    if trimmed.eq_ignore_ascii_case("settings") || trimmed.eq_ignore_ascii_case("plugins") {
+    if trimmed.eq_ignore_ascii_case("luma settings")
+        || trimmed.eq_ignore_ascii_case(">settings")
+        || trimmed.eq_ignore_ascii_case("luma plugins")
+    {
         return (UiMode::Settings, active_category);
     }
     if trimmed.eq_ignore_ascii_case("monitor") || trimmed.eq_ignore_ascii_case("dell") {
@@ -1179,6 +1199,18 @@ mod tests {
         assert_eq!(
             resolve_mode_for_query("", Category::Monitor, UiMode::MonitorControl, true),
             (UiMode::Compact, Category::All)
+        );
+        assert_eq!(
+            resolve_mode_for_query("settings", Category::All, UiMode::Search, true),
+            (UiMode::Search, Category::All)
+        );
+        assert_eq!(
+            resolve_mode_for_query("luma settings", Category::All, UiMode::Search, true),
+            (UiMode::Settings, Category::All)
+        );
+        assert_eq!(
+            resolve_mode_for_query(">settings", Category::All, UiMode::Search, true),
+            (UiMode::Settings, Category::All)
         );
     }
 }
