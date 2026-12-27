@@ -35,19 +35,19 @@ impl Spring {
     /// Subtle scale pop on overlay reveal (`0.962 -> 1.0`).
     #[inline]
     pub const fn open_scale() -> Self {
-        Self::new(1.0, 520.0, 34.0, 0.0005)
+        Self::new(1.0, 640.0, 50.0, 0.002)
     }
 
     /// Crisp vertical settle on overlay reveal (`-10 dp -> 0 dp`).
     #[inline]
     pub const fn open_y() -> Self {
-        Self::new(0.0, 500.0, 34.0, 0.15)
+        Self::new(0.0, 640.0, 50.0, 0.25)
     }
 
     /// Fast fade-in / fade-out opacity (`0.0 -> 1.0`).
     #[inline]
     pub const fn open_opacity() -> Self {
-        Self::new(0.0, 480.0, 42.0, 0.002)
+        Self::new(0.0, 700.0, 53.0, 0.01)
     }
 
     /// Ultra-responsive gliding focus pill inside the result list.
@@ -59,7 +59,7 @@ impl Spring {
     /// Smooth vertical card height morph between UI modes.
     #[inline]
     pub const fn window_height() -> Self {
-        Self::new(116.0, 440.0, 38.0, 0.25)
+        Self::new(116.0, 680.0, 52.0, 0.5)
     }
 
     /// Sliding category filter pill horizontal position & width.

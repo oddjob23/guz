@@ -39,7 +39,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_SHOWWINDOW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TranslateMessage, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLIPBOARDUPDATE, WM_CLOSE,
     WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_HOTKEY, WM_IME_COMPOSITION,
-    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_MOUSEMOVE, WM_NCCALCSIZE,
+    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL, WM_MOUSEMOVE,
+    WM_NCCALCSIZE,
     WM_PAINT, WM_QUIT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN,
     WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
@@ -194,12 +195,22 @@ pub fn clear_hwnd_input(hwnd: HWND) {
     }
 }
 
+/// Selects all text in the input buffer and notifies the app controller.
+pub fn select_all_hwnd_input(hwnd: HWND) {
+    if let Some(state) = unsafe { host_state(hwnd) } {
+        if state.input.borrow_mut().select_all() {
+            state.push_query_changed();
+        }
+    }
+}
+
 /// Application callback interface driven by `WindowHost::run_event_loop`.
 pub trait WindowCallbacks {
     fn hwnd(&self) -> HWND;
     fn on_command(&mut self, cmd: WindowCommand);
     fn on_mouse_move(&mut self, x_dp: f32, y_dp: f32);
     fn on_mouse_down(&mut self, x_dp: f32, y_dp: f32, double: bool);
+    fn on_mouse_up(&mut self) {}
     fn on_mouse_wheel(&mut self, delta: i32);
     fn on_app_message(&mut self, msg: u32, wparam: WPARAM, lparam: LPARAM);
     /// Renders if needed and returns `true` while animating, `false` when settled (0% idle CPU).
@@ -212,6 +223,7 @@ enum PendingEvent {
     Command(WindowCommand),
     MouseMove(f32, f32),
     MouseDown(f32, f32, bool),
+    MouseUp,
     MouseWheel(i32),
     AppMessage(u32, WPARAM, LPARAM),
     Resize(u32, u32, f32),
@@ -475,6 +487,7 @@ impl WindowHost {
                     }
                     PendingEvent::MouseMove(x, y) => callbacks.on_mouse_move(x, y),
                     PendingEvent::MouseDown(x, y, dbl) => callbacks.on_mouse_down(x, y, dbl),
+                    PendingEvent::MouseUp => callbacks.on_mouse_up(),
                     PendingEvent::MouseWheel(delta) => callbacks.on_mouse_wheel(delta),
                     PendingEvent::AppMessage(msg, wp, lp) => {
                         callbacks.on_app_message(msg, wp, lp);
@@ -711,6 +724,10 @@ unsafe extern "system" fn wndproc(
         WM_LBUTTONDBLCLK => {
             let (x, y) = lparam_point_dp(lparam, state.dpi_scale.get());
             state.push(PendingEvent::MouseDown(x, y, true));
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            state.push(PendingEvent::MouseUp);
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {

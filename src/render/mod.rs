@@ -232,6 +232,11 @@ impl Renderer {
         self.anim.window_height.value.clamp(60.0, self.height_dp.max(60.0))
     }
 
+    #[inline]
+    pub fn snap_height_dp(&mut self, h_dp: f32) {
+        self.anim.window_height.snap(h_dp.clamp(60.0, self.height_dp.max(60.0)));
+    }
+
     pub fn refresh_reduced_motion(&mut self) {
         self.anim.refresh_reduced_motion();
     }
@@ -246,8 +251,9 @@ impl Renderer {
         sparkline: &[f32; SPARKLINE_LEN],
         hit_layout: &mut HitLayout,
     ) -> bool {
+        self.surface.wait_for_frame_latency(16);
         self.sparkline_scratch.copy_from_slice(sparkline);
-        self.render_internal(state, perf, hit_layout, 1)
+        self.render_internal(state, perf, hit_layout, 0)
     }
 
     /// Draws and presents a full synthetic frame (including Perf HUD) for `--perf-smoke`.

@@ -26,7 +26,7 @@ use crate::settings::{AppConfig, MonitorProfileConfig, ThemeMode, load_config, l
 use crate::window::{
     DEFAULT_WIDTH_DP, HotkeyRegistration, WM_APP_SELECT_CATEGORY, WindowCallbacks, WindowHost,
     active_monitor_geometry, acquire_single_instance, clear_hwnd_input, dpi_scale_for_hwnd,
-    enable_per_monitor_dpi_v2, hide_hwnd, is_hwnd_visible, resize_hwnd_px,
+    enable_per_monitor_dpi_v2, hide_hwnd, is_hwnd_visible, resize_hwnd_px, select_all_hwnd_input,
     set_hwnd_input, set_perf_hud_timer, set_prefer_horizontal_adjust_hwnd,
     set_suppress_focus_hide_hwnd, show_hwnd_at_cursor, system_is_dark, wake_message_loop_hwnd,
 };
@@ -196,6 +196,10 @@ impl LumaApp {
         }
 
         show_hwnd_at_cursor(self.hwnd, self.width_dp, target_h_dp);
+        self.renderer.snap_height_dp(target_h_dp);
+        if !self.state.query.is_empty() {
+            select_all_hwnd_input(self.hwnd);
+        }
         self.renderer.begin_open();
         self.state.status_badge = self.plugins.status_badge();
         self.recompute_results();
@@ -211,9 +215,8 @@ impl LumaApp {
             return;
         }
         self.dragging_slider = None;
-        self.renderer.begin_close();
-        self.force_dirty = true;
-        wake_message_loop_hwnd(self.hwnd);
+        self.renderer.anim.pause_clock();
+        self.finish_hide();
     }
 
     fn finish_hide(&mut self) {
@@ -225,25 +228,50 @@ impl LumaApp {
     }
 
     fn recompute_results(&mut self) {
+        self.recompute_results_inner(false);
+    }
+
+    fn recompute_results_inner(&mut self, text_changed: bool) {
         let start = qpc_now_ticks();
         let trimmed = self.state.query.trim();
-        let snapshot = self.indexer.snapshot();
-        let max_results = self.config.max_results.clamp(4, 24);
+        let (next_mode, next_cat) = resolve_mode_for_query(
+            trimmed,
+            self.state.active_category,
+            self.state.mode,
+            text_changed,
+        );
+
+        let prev_mode = self.state.mode;
+        self.state.mode = next_mode;
+        self.state.active_category = next_cat;
+        if prev_mode != next_mode {
+            self.state.selected_action = 0;
+            self.renderer.anim.set_target_height(next_mode.target_height_dp());
+            self.renderer.anim.trigger_preview_fade();
+        }
+        // Only let plain Left/Right adjust monitor sliders when the input box is empty.
+        set_prefer_horizontal_adjust_hwnd(
+            self.hwnd,
+            next_mode == UiMode::MonitorControl && trimmed.is_empty(),
+        );
 
         self.state.results.clear();
 
-        if trimmed.eq_ignore_ascii_case("settings") || trimmed.eq_ignore_ascii_case("plugins") {
-            self.state.mode = UiMode::Settings;
-            self.state.plugin_toggles = self.plugins.toggles();
-            self.renderer.anim.set_target_height(UiMode::Settings.target_height_dp());
-        } else if trimmed.eq_ignore_ascii_case("monitor") || trimmed.eq_ignore_ascii_case("dell") {
-            self.state.mode = UiMode::MonitorControl;
-            self.state.monitor_status = self.plugins.monitor_snapshot();
-            set_prefer_horizontal_adjust_hwnd(self.hwnd, true);
-            self.renderer.anim.set_target_height(UiMode::MonitorControl.target_height_dp());
-        } else if matches!(self.state.mode, UiMode::Compact | UiMode::Search | UiMode::Clipboard) {
-            set_prefer_horizontal_adjust_hwnd(self.hwnd, false);
-            if matches!(self.state.mode, UiMode::Clipboard) {
+        match next_mode {
+            UiMode::Settings => {
+                self.state.plugin_toggles = self.plugins.toggles();
+                self.state.total_matches = self.state.plugin_toggles.len();
+            }
+            UiMode::MonitorControl => {
+                self.state.monitor_status = self.plugins.monitor_snapshot();
+                self.state.total_matches = 0;
+            }
+            UiMode::Compact => {
+                self.state.total_matches = 0;
+            }
+            UiMode::Clipboard => {
+                let snapshot = self.indexer.snapshot();
+                let max_results = self.config.max_results.clamp(4, 24);
                 let ctx = QueryCtx {
                     raw_query: &self.state.query,
                     trimmed,
@@ -253,9 +281,13 @@ impl LumaApp {
                 };
                 self.plugins.query(&ctx, &mut self.state.results);
                 self.state.total_matches = self.state.results.len();
-            } else {
+            }
+            UiMode::Search | UiMode::ActionDrawer => {
+                let snapshot = self.indexer.snapshot();
+                let max_results = self.config.max_results.clamp(4, 24);
                 let mut total = 0usize;
-                let include_apps = matches!(self.state.active_category, Category::All | Category::Apps);
+                let include_apps =
+                    matches!(self.state.active_category, Category::All | Category::Apps);
                 if include_apps {
                     total += self.matcher.match_apps_filtered(
                         trimmed,
@@ -284,16 +316,6 @@ impl LumaApp {
                     self.state.results.truncate(max_results);
                 }
                 self.state.total_matches = total;
-
-                let desired_mode = if trimmed.is_empty() && self.state.active_category == Category::All {
-                    UiMode::Compact
-                } else {
-                    UiMode::Search
-                };
-                if self.state.mode != desired_mode {
-                    self.state.mode = desired_mode;
-                    self.renderer.anim.set_target_height(desired_mode.target_height_dp());
-                }
             }
         }
 
@@ -521,14 +543,18 @@ impl LumaApp {
     }
 
     fn sync_window_height_if_needed(&mut self) {
-        let target_h_px = (self.renderer.current_animated_height_dp() * self.dpi_scale)
-            .round()
-            .max(64.0) as u32;
+        let target_h_dp = self.state.mode.target_height_dp();
+        let target_h_px = (target_h_dp * self.dpi_scale).round().max(64.0) as u32;
         if target_h_px != self.last_visible_height_px {
             let w_px = (self.width_dp * self.dpi_scale).round().max(1.0) as u32;
             self.last_visible_height_px = target_h_px;
+            self.renderer.snap_height_dp(target_h_dp);
             resize_hwnd_px(self.hwnd, w_px, target_h_px);
-            let _ = self.renderer.resize(w_px, target_h_px, self.dpi_scale);
+            let (cur_w, cur_h) = self.renderer.surface_size_px();
+            let dpi_changed = (self.dpi_scale - self.renderer.surface_dpi_scale()).abs() >= 0.001;
+            if w_px != cur_w || target_h_px > cur_h || dpi_changed {
+                let _ = self.renderer.resize(w_px, target_h_px, self.dpi_scale);
+            }
         }
     }
 
@@ -568,10 +594,7 @@ impl WindowCallbacks for LumaApp {
                 self.state.caret = caret;
                 self.state.selection_anchor = anchor;
                 if text_changed {
-                    if self.state.mode == UiMode::ActionDrawer {
-                        self.state.mode = UiMode::Search;
-                    }
-                    self.recompute_results();
+                    self.recompute_results_inner(true);
                 } else {
                     self.force_dirty = true;
                 }
@@ -620,8 +643,16 @@ impl WindowCallbacks for LumaApp {
                 let pills = Category::PILLS;
                 let cur = pills.iter().position(|c| *c == self.state.active_category).unwrap_or(0);
                 let next = (cur as i32 + delta).rem_euclid(pills.len() as i32) as usize;
-                self.state.active_category = pills[next];
-                self.recompute_results();
+                let cat = pills[next];
+                self.state.active_category = cat;
+                if cat == Category::Monitor {
+                    self.set_mode(UiMode::MonitorControl);
+                } else {
+                    if matches!(self.state.mode, UiMode::MonitorControl | UiMode::Settings | UiMode::ActionDrawer | UiMode::Clipboard) {
+                        self.state.mode = UiMode::Search;
+                    }
+                    self.recompute_results();
+                }
             }
             WindowCommand::ToggleActionDrawer => {
                 if self.state.mode == UiMode::ActionDrawer {
@@ -671,12 +702,22 @@ impl WindowCallbacks for LumaApp {
                 }
             }
             WindowCommand::Escape => {
-                if matches!(self.state.mode, UiMode::ActionDrawer | UiMode::MonitorControl | UiMode::Settings | UiMode::Clipboard) {
-                    self.set_mode(if self.state.query.is_empty() {
-                        UiMode::Compact
-                    } else {
-                        UiMode::Search
-                    });
+                if self.state.mode == UiMode::ActionDrawer {
+                    self.set_mode(UiMode::Search);
+                } else if matches!(self.state.mode, UiMode::MonitorControl | UiMode::Settings | UiMode::Clipboard)
+                    || !self.state.query.is_empty()
+                    || self.state.active_category != Category::All
+                {
+                    if !self.state.query.is_empty() {
+                        clear_hwnd_input(self.hwnd);
+                        self.state.query.clear();
+                        self.state.caret = 0;
+                        self.state.selection_anchor = 0;
+                    }
+                    self.state.active_category = Category::All;
+                    self.state.results.clear();
+                    self.state.total_matches = 0;
+                    self.set_mode(UiMode::Compact);
                 } else {
                     self.begin_hide();
                 }
@@ -722,6 +763,16 @@ impl WindowCallbacks for LumaApp {
 
     fn on_mouse_down(&mut self, x_dp: f32, y_dp: f32, double: bool) {
         self.dragging_slider = None;
+        if HitLayout::contains(self.hit_layout.search_bar, x_dp, y_dp) {
+            if self.state.mode == UiMode::ActionDrawer {
+                self.set_mode(UiMode::Search);
+            }
+            if double && !self.state.query.is_empty() {
+                select_all_hwnd_input(self.hwnd);
+            }
+            self.force_dirty = true;
+            return;
+        }
         if let Some(cat) = self.hit_layout.hit_category(x_dp, y_dp) {
             self.state.active_category = cat;
             if cat == Category::Monitor {
@@ -801,6 +852,10 @@ impl WindowCallbacks for LumaApp {
         }
     }
 
+    fn on_mouse_up(&mut self) {
+        self.dragging_slider = None;
+    }
+
     fn on_mouse_wheel(&mut self, delta: i32) {
         let step = if delta > 0 { -1 } else { 1 };
         self.on_command(WindowCommand::MoveSelection(step));
@@ -878,6 +933,50 @@ impl WindowCallbacks for LumaApp {
             self.force_dirty = true;
         }
     }
+}
+
+/// Pure mode/category state resolver used by `recompute_results_inner`.
+/// Ensures typing/deleting out of `MonitorControl`/`Settings`/`ActionDrawer`
+/// never traps focus or leaves stale results when the input box is cleared.
+pub(crate) fn resolve_mode_for_query(
+    trimmed: &str,
+    active_category: Category,
+    current_mode: UiMode,
+    text_changed: bool,
+) -> (UiMode, Category) {
+    if trimmed.eq_ignore_ascii_case("settings") || trimmed.eq_ignore_ascii_case("plugins") {
+        return (UiMode::Settings, active_category);
+    }
+    if trimmed.eq_ignore_ascii_case("monitor") || trimmed.eq_ignore_ascii_case("dell") {
+        return (UiMode::MonitorControl, active_category);
+    }
+    if trimmed.eq_ignore_ascii_case("cb") || trimmed.to_ascii_lowercase().starts_with("cb ") {
+        return (UiMode::Clipboard, Category::Clipboard);
+    }
+    if trimmed.is_empty() {
+        if !text_changed && active_category == Category::Monitor {
+            return (UiMode::MonitorControl, Category::Monitor);
+        }
+        if !text_changed && current_mode == UiMode::Clipboard {
+            return (UiMode::Clipboard, Category::Clipboard);
+        }
+        if !text_changed && active_category != Category::All {
+            return (UiMode::Search, active_category);
+        }
+        return (UiMode::Compact, Category::All);
+    }
+    let next_cat = if matches!(
+        current_mode,
+        UiMode::MonitorControl | UiMode::Settings | UiMode::ActionDrawer
+    ) && active_category == Category::Monitor
+    {
+        Category::All
+    } else if current_mode == UiMode::Clipboard {
+        Category::All
+    } else {
+        active_category
+    };
+    (UiMode::Search, next_cat)
 }
 
 fn resolve_is_dark(cfg: &AppConfig) -> bool {
@@ -1041,4 +1140,45 @@ pub fn run_perf_smoke(out_path: &str) {
     }
     let _ = std::fs::write(out_path, json);
     app.shutdown();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn query_mode_transitions_never_trap_focus() {
+        assert_eq!(
+            resolve_mode_for_query("", Category::All, UiMode::Compact, true),
+            (UiMode::Compact, Category::All)
+        );
+        assert_eq!(
+            resolve_mode_for_query("dell", Category::All, UiMode::Search, true),
+            (UiMode::MonitorControl, Category::All)
+        );
+        assert_eq!(
+            resolve_mode_for_query("del", Category::All, UiMode::MonitorControl, true),
+            (UiMode::Search, Category::All)
+        );
+        assert_eq!(
+            resolve_mode_for_query("", Category::All, UiMode::MonitorControl, true),
+            (UiMode::Compact, Category::All)
+        );
+        assert_eq!(
+            resolve_mode_for_query("", Category::All, UiMode::Settings, true),
+            (UiMode::Compact, Category::All)
+        );
+        assert_eq!(
+            resolve_mode_for_query("brave", Category::Monitor, UiMode::MonitorControl, true),
+            (UiMode::Search, Category::All)
+        );
+        assert_eq!(
+            resolve_mode_for_query("", Category::Monitor, UiMode::MonitorControl, false),
+            (UiMode::MonitorControl, Category::Monitor)
+        );
+        assert_eq!(
+            resolve_mode_for_query("", Category::Monitor, UiMode::MonitorControl, true),
+            (UiMode::Compact, Category::All)
+        );
+    }
 }
