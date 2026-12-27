@@ -1,0 +1,204 @@
+# Community-verified DDC/CI hardware profile for Dell UltraSharp U3225QE
+# Strictly read-only audit conducted on Windows 11 (2026-12-27); zero SetVCPFeature writes performed.
+# See CONTRIBUTING.md for safe read-only profiling and OSD diff-mapping guidelines.
+
+schema_version: 1
+vendor: Dell
+model: U3225QE
+edid_pnp_ids:
+  - "DEL436F"
+verified_firmware_vcp_c9:
+  - "0x4101" # Numeric scaler revision; differs from Dell's M2T10x marketing firmware string
+
+audit_context:
+  edid_version: "1.4"
+  edid_native_timing: "3840x2160"
+  panel_size_mm: "697x393"
+  tested_active_mode: "2560x1440@120Hz (DP HDR, 96 DPI)"
+  tested_gpu: "AMD Radeon RX 580 Series (no DSC)"
+  tested_software: "Dell DDPM 2.4.0.17 active during read-only audit"
+  controller_vcp_c8: "0x5605"
+  mccs_version_vcp_df: "2.1 (0x0201)"
+  note: "Unit-specific serial/service tag intentionally omitted from community profile."
+
+quirks:
+  caps_string_unreliable_on:
+    - "AMD Radeon RX 580 / DP HDR (with DDPM 2.4 running)"
+  skip_caps_string: true # 6/6 retries + 256/512/1024-byte buffers failed alternating 0xC026258B / 0xC0262589
+  vcp_60_duplicate_high_byte: true # Live DP 1 returned 0x0F0F; mask reads with & 0xFF and write low byte only
+  ignore_vcp_60_max: true # Live probe reported bogus max=0x0E even though active DP 1 is 0x0F
+  retry_on_errors:
+    - "0xC0262589" # ERROR_GRAPHICS_DDCCI_INVALID_MESSAGE_COMMAND
+    - "0xC026258B" # ERROR_GRAPHICS_DDCCI_INVALID_MESSAGE_CHECKSUM
+  min_command_spacing_ms: 50
+  max_retries: 3
+  notes:
+    - "Per-monitor mutex serialization + 50-100 ms spacing + backoff/jitter strongly recommended."
+    - "Power Mode (0xD6) failed attempt 1 with 0xC0262589 and succeeded on retry 2."
+
+# Codes that must NEVER be probed or written automatically (factory/reset/momentary).
+blocked_reset_codes:
+  - "0x04"
+  - "0x05"
+  - "0x06"
+  - "0x08"
+  - "0x0A"
+  - "0xB0"
+
+features:
+  brightness:
+    code: "0x10"
+    access: rw
+    standard: true
+    verified: read
+    observed_raw: { current: 51, max: 100 }
+    note: "Matches dxva2.dll GetMonitorBrightness."
+
+  contrast:
+    code: "0x12"
+    access: rw
+    standard: true
+    verified: read
+    observed_raw: { current: 75, max: 100 }
+    note: "Matches dxva2.dll GetMonitorContrast."
+
+  color_preset:
+    code: "0x14"
+    access: rw
+    standard: true
+    verified: read
+    observed_raw: { current: 5, max: 12 }
+    values:
+      "0x05": { label: "6500K / Standard (verify OSD label)", verified: true }
+
+  rgb_gain:
+    r: "0x16"
+    g: "0x18"
+    b: "0x1A"
+    access: rw
+    standard: true
+    verified: read
+    observed_raw: { r: "100/100", g: "100/100", b: "100/100" }
+    note: "Effective in Custom Color mode."
+
+  input_source:
+    code: "0x60"
+    access: rw
+    verified: read
+    observed_raw: { current: "0x0F0F", max: "0x0E" }
+    values:
+      "0x0F": { label: "DisplayPort 1", verified: true, note: "Observed live as 0x0F0F (duplicate high/low byte)." }
+      "0x11": { label: "HDMI 1", verified: false, note: "Standard Dell mapping; verify via OSD read-back." }
+      "0x1B": { label: "Thunderbolt 4 / USB-C", verified: false, note: "Standard modern Dell UltraSharp mapping; verify via OSD read-back." }
+
+  volume:
+    code: "0x62"
+    access: rw
+    standard: true
+    verified: read
+    observed_raw: { current: 50, max: 100 }
+    note: "Controls 3.5 mm audio line-out. Audio Mute (0x8D) is unsupported."
+
+  sharpness:
+    code: "0x87"
+    access: rw
+    standard: true
+    verified: read
+    observed_raw: { current: 50, max: 100 }
+
+  power_mode:
+    code: "0xD6"
+    access: rw
+    standard: true
+    verified: read
+    observed_raw: { current: 1, max: 255 }
+    note: "1 = On. Transiently failed attempt 1 (0xC0262589), succeeded retry 2."
+
+  display_mode:
+    code: "0xDC"
+    access: rw
+    standard: true
+    verified: read
+    observed_raw: { current: 0, max: 255 }
+    values: {}
+    note: "Picture preset mode; map exact labels via read-only OSD diff."
+
+  # Read-only diagnostic / asset metadata registers verified live.
+  diagnostics:
+    usage_hours: { code: "0xC0", access: ro, verified: read }
+    controller_type: { code: "0xC8", access: ro, verified: read, observed_hex: "0x5605" }
+    firmware_level: { code: "0xC9", access: ro, verified: read, observed_hex: "0x4101" }
+    mccs_version: { code: "0xDF", access: ro, verified: read, observed_hex: "0x0201" }
+
+  # Experimental codes: blocked from automatic writes by default.
+  # Verify via read-only OSD diff before opting in through %AppData%\luma\monitor_profiles.toml.
+  experimental:
+    als:
+      code: "0x66"
+      access: rw
+      experimental: true
+      observed_raw: { current: 1, max: 1 }
+      note: "Deviates from MCCS 2.2's 1/2 encoding (likely Dell bool 0/1); verify toggle via OSD diff."
+
+    kvm_usb:
+      code: "0xE7"
+      access: rw
+      experimental: true
+      observed_raw: { current: "0x1400", max: "0xFFFF" }
+      opt_in_key: "allow_experimental_kvm"
+      note: "Community reports 0xFF00 cycles KVM on Dell U-series; verify via OSD diff before enabling writes."
+
+    pbp_order:
+      code: "0xE8"
+      access: rw
+      experimental: true
+      observed_raw: { current: "0x0019", max: "0xFFFF" }
+      opt_in_key: "allow_experimental_pbp"
+      note: "Bit-packed PBP/PIP sub-input / window source order; verify via OSD diff."
+
+    pbp_mode:
+      code: "0xE9"
+      access: rw
+      experimental: true
+      observed_raw: { current: "0x0000", max: "0x00FF" }
+      opt_in_key: "allow_experimental_pbp"
+      note: "PBP/PIP mode & layout (0x00 = disabled); verify via OSD diff."
+
+  # Live readable but undocumented Dell proprietary registers — keep read-only / do not guess writes.
+  undocumented_readable_do_not_write:
+    - "0xE0"
+    - "0xE2"
+    - "0xE3"
+    - "0xE5"
+    - "0xE6"
+    - "0xEA"
+    - "0xEE"
+    - "0xEF"
+    - "0xF0"
+    - "0xF1"
+    - "0xF2"
+    - "0xF5"
+    - "0xFA"
+    - "0xFD"
+
+  # Failed both probe attempts with transient/command error (0xC0262589).
+  unstable:
+    - "0xE4"
+
+  # Returned VCP_NOT_SUPPORTED (0xC0262584). Note: 0xF8 gave 0xC0262589 then 0xC0262584.
+  unsupported:
+    - "0x8D" # Audio Mute (no built-in speakers; 3.5 mm line-out only)
+    - "0xE1"
+    - "0xEB"
+    - "0xEC"
+    - "0xED"
+    - "0xF3"
+    - "0xF4"
+    - "0xF6"
+    - "0xF7"
+    - "0xF8"
+    - "0xF9"
+    - "0xFB"
+    - "0xFC"
+    - "0xFE"
+    - "0xFF"

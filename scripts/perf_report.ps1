@@ -64,7 +64,11 @@ try {
         }
         if (Test-Path $latestJson) {
             $smoke = Get-Content $latestJson -Raw | ConvertFrom-Json
-            Write-Host "==> Smoke: FPS=$($smoke.fps) | p95=$($smoke.p95_ms)ms | p99=$($smoke.p99_ms)ms | jank=$($smoke.jank_frames) | WS=$($smoke.working_set_mb)MB | Priv=$($smoke.private_mb)MB | IdleCPU=$($smoke.idle_cpu_percent)% | Wake=$($smoke.wake_to_frame_ms)ms | Query=$($smoke.query_us)us" -ForegroundColor Green
+            $activeWsStr = if ($null -ne $smoke.active_working_set_mb) { " | ActiveWS=$($smoke.active_working_set_mb)MB" } else { "" }
+            $initStr = if ($null -ne $smoke.startup_warmup_ms) { " | Init=$($smoke.startup_warmup_ms)ms" } else { "" }
+            $warmStr = if ($null -ne $smoke.warm_wake_ms) { " | WarmWake=$($smoke.warm_wake_ms)ms" } else { "" }
+            $idxStr = if ($null -ne $smoke.indexer_startup_ms) { " | Idx=$($smoke.indexer_startup_ms)ms" } else { "" }
+            Write-Host "==> Smoke: FPS=$($smoke.fps) | p95=$($smoke.p95_ms)ms | p99=$($smoke.p99_ms)ms | jank=$($smoke.jank_frames) | IdleWS=$($smoke.working_set_mb)MB$activeWsStr | Priv=$($smoke.private_mb)MB | IdleCPU=$($smoke.idle_cpu_percent)% | Wake=$($smoke.wake_to_frame_ms)ms$warmStr$initStr$idxStr | Query=$($smoke.query_us)us" -ForegroundColor Green
         }
     }
 
@@ -92,7 +96,18 @@ try {
     }
 
     $ts = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss')
-    $status = if ($violations.Count -eq 0) { 'PASS' } else { 'WARN: ' + ($violations -join '; ') }
+    $notes = @()
+    if ($smoke -and $null -ne $smoke.active_working_set_mb -and $smoke.active_working_set_mb -gt 0) {
+        $notes += "ActiveWS=$($smoke.active_working_set_mb)MB"
+    }
+    if ($smoke -and $null -ne $smoke.warm_wake_ms -and $smoke.warm_wake_ms -gt 0) {
+        $notes += "WarmWake=$($smoke.warm_wake_ms)ms"
+    }
+    if ($smoke -and $null -ne $smoke.startup_warmup_ms -and $smoke.startup_warmup_ms -gt 0) {
+        $notes += "Init=$($smoke.startup_warmup_ms)ms"
+    }
+    $noteSuffix = if ($notes.Count -gt 0) { " (" + ($notes -join ', ') + ")" } else { "" }
+    $status = if ($violations.Count -eq 0) { "PASS$noteSuffix" } else { 'WARN: ' + ($violations -join '; ') + $noteSuffix }
     $wsCol = if ($smoke) { $smoke.working_set_mb } else { '-' }
     $prCol = if ($smoke) { $smoke.private_mb } else { '-' }
     $cpuCol = if ($smoke) { $smoke.idle_cpu_percent } else { '-' }

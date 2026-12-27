@@ -133,7 +133,9 @@ impl Renderer {
         dpi_scale: f32,
         target_hz: f32,
     ) -> Result<Self> {
-        let surface = D2DSurface::new(hwnd, width_px, height_px, dpi_scale)?;
+        let max_height_px = height_px
+            .max((UiMode::Settings.target_height_dp() * dpi_scale.max(1.0)).round().max(1.0) as u32);
+        let surface = D2DSurface::new(hwnd, width_px, max_height_px, dpi_scale)?;
         let formats = TextFormats::new()?;
         let scale = surface.dpi_scale();
         let width_dp = surface.width_px() as f32 / scale;
@@ -161,11 +163,32 @@ impl Renderer {
     }
 
     pub fn resize(&mut self, width_px: u32, height_px: u32, dpi_scale: f32) -> Result<()> {
-        self.surface.resize(width_px, height_px, dpi_scale)?;
-        let scale = self.surface.dpi_scale();
-        self.width_dp = self.surface.width_px() as f32 / scale;
-        self.height_dp = self.surface.height_px() as f32 / scale;
+        let scale = if dpi_scale.is_finite() && dpi_scale > 0.25 {
+            dpi_scale
+        } else {
+            self.surface.dpi_scale()
+        };
+        let dpi_changed = (scale - self.surface.dpi_scale()).abs() >= 0.001;
+        let cap_h_px = if dpi_changed {
+            height_px.max((UiMode::Settings.target_height_dp() * scale).round().max(1.0) as u32)
+        } else {
+            height_px
+        };
+        self.surface.resize(width_px, cap_h_px, scale)?;
+        let actual_scale = self.surface.dpi_scale();
+        self.width_dp = self.surface.width_px() as f32 / actual_scale;
+        self.height_dp = self.surface.height_px() as f32 / actual_scale;
         Ok(())
+    }
+
+    #[inline]
+    pub fn surface_size_px(&self) -> (u32, u32) {
+        (self.surface.width_px(), self.surface.height_px())
+    }
+
+    #[inline]
+    pub fn surface_dpi_scale(&self) -> f32 {
+        self.surface.dpi_scale()
     }
 
     #[inline]
@@ -238,6 +261,21 @@ impl Renderer {
         let mut hit = core::mem::take(&mut self.synthetic_hit);
         let _ = self.render_internal(state, perf, &mut hit, 0);
         self.synthetic_hit = hit;
+    }
+
+    /// Pre-warms D3D11/D2D1/DirectWrite pipelines while the overlay HWND is still hidden
+    /// so the user's first `Alt+Space` wake hits warm GPU shaders and glyph caches.
+    pub fn warmup_pipeline(
+        &mut self,
+        state: &UiState,
+        perf: &PerfSnapshot,
+        sparkline: &[f32; SPARKLINE_LEN],
+    ) {
+        self.sparkline_scratch.copy_from_slice(sparkline);
+        let mut hit = core::mem::take(&mut self.synthetic_hit);
+        let _ = self.render_internal(state, perf, &mut hit, 0);
+        self.synthetic_hit = hit;
+        self.anim.pause_clock();
     }
 
     fn render_internal(

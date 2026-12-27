@@ -162,6 +162,7 @@ struct TelemetryMeta {
 }
 
 pub struct DellMonitorPlugin {
+    profiles: Vec<MonitorProfileConfig>,
     snapshot: Arc<Mutex<MonitorSnapshot>>,
     meta: Arc<Mutex<TelemetryMeta>>,
     profile: Arc<Mutex<MonitorProfileConfig>>,
@@ -177,6 +178,15 @@ impl DellMonitorPlugin {
         notify_hwnd_raw: isize,
         probe_only: bool,
     ) -> Self {
+        Self::new_with_enabled(profiles, notify_hwnd_raw, probe_only, true)
+    }
+
+    pub fn new_with_enabled(
+        profiles: Vec<MonitorProfileConfig>,
+        notify_hwnd_raw: isize,
+        probe_only: bool,
+        start_worker: bool,
+    ) -> Self {
         let initial_profile = find_monitor_profile(&profiles, "DEL436F")
             .cloned()
             .unwrap_or_else(MonitorProfileConfig::dell_u3225qe);
@@ -184,7 +194,9 @@ impl DellMonitorPlugin {
         let initial_snapshot = MonitorSnapshot {
             connected: false,
             model_name: format!("{} {}", initial_profile.vendor, initial_profile.model),
-            status_text: if probe_only {
+            status_text: if !start_worker {
+                "Monitor plugin disabled".to_string()
+            } else if probe_only {
                 "Read-only probe pending…".to_string()
             } else {
                 "Probing DDC/CI…".to_string()
@@ -213,44 +225,62 @@ impl DellMonitorPlugin {
         let profile = Arc::new(Mutex::new(initial_profile));
         let queue = Arc::new((
             Mutex::new(PendingCommands {
-                refresh: true,
+                refresh: start_worker,
                 ..Default::default()
             }),
             Condvar::new(),
         ));
         let notify_hwnd = Arc::new(AtomicIsize::new(notify_hwnd_raw));
 
-        let worker_handle = {
-            let snapshot = Arc::clone(&snapshot);
-            let meta = Arc::clone(&meta);
-            let profile = Arc::clone(&profile);
-            let queue = Arc::clone(&queue);
-            let notify_hwnd = Arc::clone(&notify_hwnd);
-            thread::Builder::new()
-                .name("luma-ddc-worker".to_string())
-                .spawn(move || {
-                    ddc_worker_loop(
-                        profiles,
-                        snapshot,
-                        meta,
-                        profile,
-                        queue,
-                        notify_hwnd,
-                        probe_only,
-                    );
-                })
-                .ok()
-        };
-
-        Self {
+        let plugin = Self {
+            profiles,
             snapshot,
             meta,
             profile,
             queue,
             notify_hwnd,
             probe_only,
-            worker: Mutex::new(worker_handle),
+            worker: Mutex::new(None),
+        };
+        if start_worker {
+            plugin.ensure_worker_started();
         }
+        plugin
+    }
+
+    /// Starts the background DDC/CI worker thread lazily if not already running.
+    pub fn ensure_worker_started(&self) {
+        let Ok(mut slot) = self.worker.lock() else {
+            return;
+        };
+        if slot.is_some() {
+            return;
+        }
+        if let Ok(mut q) = self.queue.0.lock() {
+            q.shutdown = false;
+            q.refresh = true;
+        }
+        let profiles = self.profiles.clone();
+        let snapshot = Arc::clone(&self.snapshot);
+        let meta = Arc::clone(&self.meta);
+        let profile = Arc::clone(&self.profile);
+        let queue = Arc::clone(&self.queue);
+        let notify_hwnd = Arc::clone(&self.notify_hwnd);
+        let probe_only = self.probe_only;
+        *slot = thread::Builder::new()
+            .name("luma-ddc-worker".to_string())
+            .spawn(move || {
+                ddc_worker_loop(
+                    profiles,
+                    snapshot,
+                    meta,
+                    profile,
+                    queue,
+                    notify_hwnd,
+                    probe_only,
+                );
+            })
+            .ok();
     }
 
     pub fn set_notify_hwnd(&self, hwnd_raw: isize) {

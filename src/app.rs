@@ -16,7 +16,10 @@ use crate::icons::{IconLoader, IconTile};
 use crate::indexer::{Indexer, IndexerConfig, build_synthetic_index, path_bins::PathScanConfig};
 use crate::launch::{copy_text_to_clipboard, launch_target, reveal_in_explorer};
 use crate::matcher::{FrecencyStore, FuzzyMatcher};
-use crate::perf::{FrameTracker, ProcessSampler, SPARKLINE_LEN, qpc_frequency, qpc_now_ticks, snapshot_to_json, ticks_to_ms};
+use crate::perf::{
+    FrameTracker, ProcessSampler, SPARKLINE_LEN, SmokeBreakdown, qpc_frequency, qpc_now_ticks,
+    snapshot_to_json_extended, ticks_to_ms, trim_working_set,
+};
 use crate::plugins::PluginManager;
 use crate::render::{HitLayout, Renderer};
 use crate::settings::{AppConfig, MonitorProfileConfig, ThemeMode, load_config, load_monitor_profiles, save_config};
@@ -24,8 +27,8 @@ use crate::window::{
     DEFAULT_WIDTH_DP, HotkeyRegistration, WM_APP_SELECT_CATEGORY, WindowCallbacks, WindowHost,
     active_monitor_geometry, acquire_single_instance, clear_hwnd_input, dpi_scale_for_hwnd,
     enable_per_monitor_dpi_v2, hide_hwnd, is_hwnd_visible, resize_hwnd_px,
-    set_hwnd_input, set_prefer_horizontal_adjust_hwnd, set_suppress_focus_hide_hwnd,
-    show_hwnd_at_cursor, system_is_dark, wake_message_loop_hwnd,
+    set_hwnd_input, set_perf_hud_timer, set_prefer_horizontal_adjust_hwnd,
+    set_suppress_focus_hide_hwnd, show_hwnd_at_cursor, system_is_dark, wake_message_loop_hwnd,
 };
 
 const MAX_VISIBLE_ROWS: usize = 6;
@@ -143,6 +146,10 @@ impl LumaApp {
             force_dirty: true,
         };
         app.recompute_results();
+        // Compile D3D11/D2D1/DirectWrite pipelines while hidden so the first Alt+Space wake is fast.
+        let warmup_metrics = app.sampler.last();
+        let warmup_snap = app.frame_tracker.snapshot(&warmup_metrics);
+        app.renderer.warmup_pipeline(&app.state, &warmup_snap, &app.sparkline_buf);
         Ok(app)
     }
 
@@ -177,18 +184,24 @@ impl LumaApp {
         self.dpi_scale = mon.dpi_scale.max(1.0);
         self.frame_tracker.set_target_hz(mon.refresh_hz);
         self.renderer.set_target_hz(mon.refresh_hz);
-        self.renderer.refresh_reduced_motion();
 
         let target_h_dp = self.state.mode.target_height_dp();
         let w_px = (self.width_dp * self.dpi_scale).round().max(1.0) as u32;
         let h_px = (target_h_dp * self.dpi_scale).round().max(1.0) as u32;
         self.last_visible_height_px = h_px;
-        let _ = self.renderer.resize(w_px, h_px, self.dpi_scale);
+        let (cur_w, cur_h) = self.renderer.surface_size_px();
+        let dpi_changed = (self.dpi_scale - self.renderer.surface_dpi_scale()).abs() >= 0.001;
+        if w_px != cur_w || h_px > cur_h || dpi_changed {
+            let _ = self.renderer.resize(w_px, h_px, self.dpi_scale);
+        }
 
         show_hwnd_at_cursor(self.hwnd, self.width_dp, target_h_dp);
         self.renderer.begin_open();
         self.state.status_badge = self.plugins.status_badge();
         self.recompute_results();
+        if self.state.show_perf_hud {
+            set_perf_hud_timer(self.hwnd, true);
+        }
         self.force_dirty = true;
         wake_message_loop_hwnd(self.hwnd);
     }
@@ -204,9 +217,11 @@ impl LumaApp {
     }
 
     fn finish_hide(&mut self) {
+        set_perf_hud_timer(self.hwnd, false);
         hide_hwnd(self.hwnd);
         self.frame_tracker.pause_idle();
         let _ = self.frecency.save_if_dirty();
+        trim_working_set();
     }
 
     fn recompute_results(&mut self) {
@@ -282,9 +297,11 @@ impl LumaApp {
             }
         }
 
-        for item in &self.state.results {
-            if let IconRef::ShellPath(path) = &item.icon {
-                self.icons.request(path);
+        if self.state.mode != UiMode::Compact {
+            for item in &self.state.results {
+                if let IconRef::ShellPath(path) = &item.icon {
+                    self.icons.request(path);
+                }
             }
         }
 
@@ -514,6 +531,7 @@ impl LumaApp {
     }
 
     pub fn shutdown(&mut self) {
+        set_perf_hud_timer(self.hwnd, false);
         self.icons.shutdown();
         self.indexer.shutdown();
         self.plugins.shutdown();
@@ -620,6 +638,7 @@ impl WindowCallbacks for LumaApp {
                     let _ = self.sampler.sample();
                     self.last_hud_sample = Instant::now();
                 }
+                set_perf_hud_timer(self.hwnd, self.state.show_perf_hud && is_hwnd_visible(self.hwnd));
                 self.force_dirty = true;
             }
             WindowCommand::ReloadConfig => self.reload_config(),
@@ -839,13 +858,17 @@ impl WindowCallbacks for LumaApp {
         if !still_animating {
             self.frame_tracker.pause_idle();
         }
-        still_animating || self.force_dirty || self.state.show_perf_hud
+        still_animating || self.force_dirty
     }
 
     fn on_resize(&mut self, width_px: u32, height_px: u32, dpi_scale: f32) {
         self.dpi_scale = dpi_scale.max(1.0);
-        let _ = self.renderer.resize(width_px, height_px, self.dpi_scale);
-        self.force_dirty = true;
+        let (cur_w, cur_h) = self.renderer.surface_size_px();
+        let dpi_changed = (self.dpi_scale - self.renderer.surface_dpi_scale()).abs() >= 0.001;
+        if width_px != cur_w || height_px > cur_h || dpi_changed {
+            let _ = self.renderer.resize(width_px, height_px, self.dpi_scale);
+            self.force_dirty = true;
+        }
     }
 }
 
@@ -906,6 +929,7 @@ pub fn run_perf_smoke(out_path: &str) {
     let profiles = load_monitor_profiles();
     let is_dark = resolve_is_dark(&config);
 
+    let startup_start = qpc_now_ticks();
     let Ok(mut host) = WindowHost::create(is_dark, false) else {
         return;
     };
@@ -913,10 +937,11 @@ pub fn run_perf_smoke(out_path: &str) {
     let Ok(mut app) = LumaApp::new(&mut host, config, profiles, true, true) else {
         return;
     };
+    let startup_warmup_ms = ticks_to_ms(qpc_now_ticks() - startup_start, app.qpc_freq) as f32;
     app.suppress_auto_hide = true;
     set_suppress_focus_hide_hwnd(host.hwnd(), true);
 
-    // 1. Measure cold wake-to-first-frame latency
+    // 1. Measure first visible wake-to-first-frame latency (post startup warm-up)
     app.show_overlay();
     let _ = app.on_tick_and_present();
 
@@ -962,18 +987,46 @@ pub fn run_perf_smoke(out_path: &str) {
         app.frame_tracker.mark_frame_presented();
     }
 
-    // 4. Hide and measure true settled idle CPU% over 2 seconds (no ticking)
+    // 4. Wait (bounded) for initial background Indexer pass so idle CPU reflects true settled state,
+    //    and honestly capture peak active WS/Private AFTER Shell/AppsFolder DLLs are loaded.
+    let idx_wait_start = Instant::now();
+    while app.indexer.snapshot().generation == 0 && idx_wait_start.elapsed() < Duration::from_secs(3) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let indexer_startup_ms = ticks_to_ms(qpc_now_ticks() - startup_start, app.qpc_freq) as f32;
+    let active_metrics = app.sampler.refresh_memory_only();
+
+    // 5. Hide to tray (trims resident pages) and measure true settled idle CPU% over 2 seconds
     app.finish_hide();
-    let _ = app.sampler.sample(); // reset baseline
+    let _ = app.sampler.sample(); // reset CPU & capture idle-trimmed WS baseline
     std::thread::sleep(Duration::from_secs(2));
     let idle_metrics = app.sampler.sample();
+
+    // 6. Measure warm wake-to-first-frame straight out of hidden trimmed idle
+    let warm_start = qpc_now_ticks();
+    app.show_overlay();
+    let _ = app.on_tick_and_present();
+    let warm_wake_ms = ticks_to_ms(qpc_now_ticks() - warm_start, app.qpc_freq) as f32;
 
     let exe_bytes = std::env::current_exe()
         .and_then(|p| std::fs::metadata(p))
         .map(|m| m.len())
         .unwrap_or(0);
     let final_snap = app.frame_tracker.snapshot(&idle_metrics);
-    let json = snapshot_to_json(&final_snap, exe_bytes, synth.entries.len(), idle_metrics.cpu_percent);
+    let breakdown = SmokeBreakdown {
+        active_working_set_mb: active_metrics.working_set_mb,
+        idle_trimmed_working_set_mb: idle_metrics.working_set_mb,
+        startup_warmup_ms,
+        warm_wake_ms,
+        indexer_startup_ms,
+    };
+    let json = snapshot_to_json_extended(
+        &final_snap,
+        exe_bytes,
+        synth.entries.len(),
+        idle_metrics.cpu_percent,
+        &breakdown,
+    );
     if let Some(parent) = std::path::Path::new(out_path).parent() {
         let _ = std::fs::create_dir_all(parent);
     }

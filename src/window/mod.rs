@@ -34,14 +34,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW,
     GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW, IsWindow,
-    IsWindowVisible, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-    WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_HOTKEY, WM_IME_COMPOSITION, WM_KEYDOWN,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_MOUSEMOVE, WM_NCCALCSIZE, WM_PAINT,
-    WM_QUIT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WNDCLASSEXW,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    IsWindowVisible, KillTimer, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TranslateMessage, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLIPBOARDUPDATE, WM_CLOSE,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_HOTKEY, WM_IME_COMPOSITION,
+    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_MOUSEMOVE, WM_NCCALCSIZE,
+    WM_PAINT, WM_QUIT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN,
+    WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -53,6 +53,9 @@ pub const DEFAULT_WIDTH_DP: f32 = 680.0;
 pub const WM_APP_SELECT_CATEGORY: u32 = 0x8011;
 /// Posted internally to wake the blocking `GetMessageW` idle loop.
 pub const WM_APP_WAKE: u32 = 0x8012;
+/// Win32 timer ID driving calm 4 Hz refreshes while the Perf HUD is visible and idle.
+pub const TIMER_PERF_HUD: usize = 1;
+const PERF_HUD_INTERVAL_MS: u32 = 250;
 
 /// Acquires the single-instance mutex (`Local\LumaLauncherSingleInstance`).
 /// If another instance is already running, posts `WM_APP_TOGGLE_OVERLAY` to it and returns `None`.
@@ -95,7 +98,6 @@ pub fn show_hwnd_at_cursor(hwnd: HWND, width_dp: f32, height_dp: f32) {
         state.wake_anim.set(true);
     }
     unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
@@ -147,6 +149,20 @@ pub fn wake_message_loop_hwnd(hwnd: HWND) {
     }
     unsafe {
         let _ = PostMessageW(Some(hwnd), WM_APP_WAKE, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// Starts or stops the calm 4 Hz timer used to refresh the Perf HUD without busy-spinning.
+pub fn set_perf_hud_timer(hwnd: HWND, enabled: bool) {
+    if hwnd.is_invalid() {
+        return;
+    }
+    unsafe {
+        if enabled {
+            let _ = SetTimer(Some(hwnd), TIMER_PERF_HUD, PERF_HUD_INTERVAL_MS, None);
+        } else {
+            let _ = KillTimer(Some(hwnd), TIMER_PERF_HUD);
+        }
     }
 }
 
@@ -608,6 +624,13 @@ unsafe extern "system" fn wndproc(
         WM_APP_WAKE => {
             state.wake_anim.set(true);
             LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == TIMER_PERF_HUD {
+                state.wake_anim.set(true);
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_APP_TRAY_ICON => {
             let ev = (lparam.0 & 0xFFFF) as u32;

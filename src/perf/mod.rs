@@ -9,7 +9,7 @@ use std::fmt::Write as _;
 use windows::Win32::Foundation::FILETIME;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
-use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes, SetProcessWorkingSetSize};
 
 pub const FRAME_HISTORY_CAP: usize = 240;
 pub const SPARKLINE_LEN: usize = 60;
@@ -333,9 +333,38 @@ fn read_process_memory_bytes() -> (usize, usize) {
     }
 }
 
+/// Gently trims unused resident pages when hiding the overlay to idle in the system tray.
+/// Does not modify committed private bytes; D3D/Shell pages fault back in milliseconds on wake.
+pub fn trim_working_set() {
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
+/// Extended breakdown metrics reported by `--perf-smoke` alongside core fields.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SmokeBreakdown {
+    pub active_working_set_mb: f32,
+    pub idle_trimmed_working_set_mb: f32,
+    pub startup_warmup_ms: f32,
+    pub warm_wake_ms: f32,
+    pub indexer_startup_ms: f32,
+}
+
 /// Minimal dependency-free JSON serializer for `--perf-smoke` reports.
 pub fn snapshot_to_json(snap: &PerfSnapshot, exe_bytes: u64, indexed_items: usize, settled_cpu_pct: f32) -> String {
-    let mut s = String::with_capacity(512);
+    snapshot_to_json_extended(snap, exe_bytes, indexed_items, settled_cpu_pct, &SmokeBreakdown::default())
+}
+
+/// Extended JSON serializer including active vs idle-trimmed WS and cold/warm wake breakdown.
+pub fn snapshot_to_json_extended(
+    snap: &PerfSnapshot,
+    exe_bytes: u64,
+    indexed_items: usize,
+    settled_cpu_pct: f32,
+    extra: &SmokeBreakdown,
+) -> String {
+    let mut s = String::with_capacity(640);
     let _ = writeln!(s, "{{");
     let _ = writeln!(s, "  \"exe_bytes\": {exe_bytes},");
     let _ = writeln!(s, "  \"indexed_items\": {indexed_items},");
@@ -348,9 +377,14 @@ pub fn snapshot_to_json(snap: &PerfSnapshot, exe_bytes: u64, indexed_items: usiz
     let _ = writeln!(s, "  \"max_frame_ms\": {:.3},", snap.max_frame_ms);
     let _ = writeln!(s, "  \"jank_frames\": {},", snap.jank_frames);
     let _ = writeln!(s, "  \"total_frames\": {},", snap.total_frames);
+    let _ = writeln!(s, "  \"startup_warmup_ms\": {:.3},", extra.startup_warmup_ms);
     let _ = writeln!(s, "  \"wake_to_frame_ms\": {:.3},", snap.wake_to_frame_ms);
+    let _ = writeln!(s, "  \"warm_wake_ms\": {:.3},", extra.warm_wake_ms);
+    let _ = writeln!(s, "  \"indexer_startup_ms\": {:.1},", extra.indexer_startup_ms);
     let _ = writeln!(s, "  \"query_us\": {:.1},", snap.query_us);
     let _ = writeln!(s, "  \"working_set_mb\": {:.2},", snap.working_set_mb);
+    let _ = writeln!(s, "  \"active_working_set_mb\": {:.2},", extra.active_working_set_mb);
+    let _ = writeln!(s, "  \"idle_trimmed_working_set_mb\": {:.2},", extra.idle_trimmed_working_set_mb);
     let _ = writeln!(s, "  \"private_mb\": {:.2},", snap.private_mb);
     let _ = writeln!(s, "  \"idle_cpu_percent\": {:.4}", settled_cpu_pct);
     let _ = write!(s, "}}");

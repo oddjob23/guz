@@ -245,14 +245,21 @@ impl D2DSurface {
             self.dpi_scale
         };
         let dpi = 96.0 * scale;
+        let dpi_changed = (scale - self.dpi_scale).abs() >= 0.001;
 
-        if w == self.width_px && h == self.height_px && (scale - self.dpi_scale).abs() < 0.001 {
+        // Avoid expensive DXGI ResizeBuffers churn while morphing height inside allocated capacity.
+        if !dpi_changed && w == self.width_px && h <= self.height_px {
             return Ok(());
         }
 
         self.dpi_scale = scale;
+        let target_h = if dpi_changed {
+            h
+        } else {
+            h.max(self.height_px)
+        };
 
-        if w != self.width_px || h != self.height_px {
+        if w != self.width_px || target_h != self.height_px {
             // Release all references to the swap chain backbuffer before ResizeBuffers.
             unsafe {
                 self.dc.SetTarget(None::<&ID2D1Image>);
@@ -263,7 +270,7 @@ impl D2DSurface {
                 self.swap_chain.ResizeBuffers(
                     2,
                     w,
-                    h,
+                    target_h,
                     DXGI_FORMAT_B8G8R8A8_UNORM,
                     DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
                 )?;
@@ -276,7 +283,7 @@ impl D2DSurface {
             }
             self.target_bitmap = Some(bitmap);
             self.width_px = w;
-            self.height_px = h;
+            self.height_px = target_h;
         } else {
             unsafe {
                 self.dc.SetDpi(dpi, dpi);

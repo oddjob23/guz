@@ -51,10 +51,11 @@ impl PluginManager {
             #[cfg(feature = "plugin-clipboard")]
             clipboard: clipboard::ClipboardPlugin::new(),
             #[cfg(feature = "plugin-monitor")]
-            monitor: dell_monitor::DellMonitorPlugin::new(
+            monitor: dell_monitor::DellMonitorPlugin::new_with_enabled(
                 monitor_profiles,
                 notify_hwnd_raw,
                 probe_only,
+                config.enabled_plugins.monitor,
             ),
             #[cfg(feature = "plugin-files")]
             files: files::FilesPlugin::new(config.file_search_roots.clone(), notify_hwnd_raw),
@@ -79,6 +80,11 @@ impl PluginManager {
 
     pub fn set_enabled(&mut self, id: &str, enabled: bool) {
         self.enabled.set_enabled(id, enabled);
+        #[cfg(feature = "plugin-monitor")]
+        if id == "monitor" && enabled {
+            self.monitor.ensure_worker_started();
+            self.monitor.refresh();
+        }
     }
 
     pub fn toggles(&self) -> Vec<PluginToggle> {
