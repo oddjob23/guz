@@ -5,7 +5,7 @@
 #define MyAppVersion "0.1.0"
 #define MyAppPublisher "Guz Contributors"
 #define MyAppExeName "guz.exe"
-#define MyAppURL "https://github.com/<owner>/guz"
+#define MyAppURL "https://github.com/oddjob23/guz"
 
 [Setup]
 AppId={{8E9B7D4C-2F31-4C6E-9B7A-1A2B3C4D5E6F}

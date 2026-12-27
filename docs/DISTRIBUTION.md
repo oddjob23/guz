@@ -27,8 +27,8 @@ If releasing before code signing is active, submit the ZIP/EXE as a false-positi
 - https://www.microsoft.com/en-us/wdsi/filesubmission → select **Software developer** → upload `guz.exe` and link the public GitHub repo.
 
 ### 3. Publish via Package Managers (No Browser Mark-of-the-Web Warning)
-- **WinGet:** Update `<owner>` and `<SHA256_HEX_UPPERCASE>` in `packaging/winget/Guz.Guz.yaml` and open a PR to `microsoft/winget-pkgs`.
-- **Scoop:** Host `packaging/scoop/guz.json` in your own Scoop bucket (`scoop bucket add guz https://github.com/<owner>/scoop-guz`) or submit to `ScoopInstaller/Extras`.
+- **WinGet:** Update `<SHA256_HEX_UPPERCASE>` in `packaging/winget/Guz.Guz.yaml` and open a PR to `microsoft/winget-pkgs`.
+- **Scoop:** Host `packaging/scoop/guz.json` in your own Scoop bucket (`scoop bucket add guz https://github.com/oddjob23/scoop-guz`) or submit to `ScoopInstaller/Extras`.
 
 ## Release Flow
 ```powershell

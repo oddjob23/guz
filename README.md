@@ -49,7 +49,7 @@ Download `guz-vX.Y.Z-win64.zip`, verify its SHA-256 against `SHA256SUMS.txt`, ex
 ### Option 3: Build from Source
 Requires Windows 11 (x64), Rust Edition 2024 (`x86_64-pc-windows-msvc`), and MSVC Build Tools / Windows SDK (`rc.exe`).
 ```powershell
-git clone https://github.com/<owner>/guz.git
+git clone https://github.com/oddjob23/guz.git
 cd guz
 powershell -ExecutionPolicy Bypass -File scripts\perf_report.ps1 -Label local
 powershell -ExecutionPolicy Bypass -File scripts\package_release.ps1
