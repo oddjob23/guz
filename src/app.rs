@@ -648,6 +648,7 @@ impl LumaApp {
                     working_dir.as_deref(),
                     elevated,
                     aumid.as_deref(),
+                    Some(self.hwnd),
                 );
                 match res {
                     Ok(()) => {
@@ -662,7 +663,7 @@ impl LumaApp {
                 }
             }
             ExecOutcome::RevealPath(path) => {
-                match reveal_in_explorer(&path) {
+                match reveal_in_explorer(&path, Some(self.hwnd)) {
                     Ok(()) => self.begin_hide(),
                     Err(e) => self.set_toast(format!("Reveal failed: {e}")),
                 }

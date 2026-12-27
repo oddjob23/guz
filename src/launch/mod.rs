@@ -1,39 +1,430 @@
-//! Win32 target launching (Shell + UWP AUMID), Explorer reveal, and clipboard copy.
+//! Win32 target launching (Shell + UWP AUMID), Explorer reveal, foreground focus handoff,
+//! Recycle Bin deletion, and clipboard copy.
 
+use std::ffi::c_void;
 use std::mem::size_of;
+use std::path::Path;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND};
+use windows::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE, HWND, LPARAM, WAIT_OBJECT_0};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::System::Com::{CLSCTX_LOCAL_SERVER, CoCreateInstance};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::Threading::{
+    AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId, GetProcessId, OpenProcess,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    WaitForSingleObject,
+};
 use windows::Win32::UI::Shell::{
     AO_NONE, ApplicationActivationManager, FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
     FOF_NOERRORUI, FOF_SILENT, IApplicationActivationManager, ILCreateFromPathW, ILFree,
-    SEE_MASK_FLAG_NO_UI, SEE_MASK_UNICODE, SHELLEXECUTEINFOW, SHFILEOPSTRUCTW, SHFileOperationW,
-    SHOpenFolderAndSelectItems, ShellExecuteExW,
+    SEE_MASK_FLAG_NO_UI, SEE_MASK_NOCLOSEPROCESS, SEE_MASK_UNICODE, SHELLEXECUTEINFOW,
+    SHFILEOPSTRUCTW, SHFileOperationW, SHOpenFolderAndSelectItems, ShellExecuteExW,
 };
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-use windows::core::PCWSTR;
+use windows::Win32::UI::WindowsAndMessaging::{
+    ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, EnumChildWindows, EnumWindows, GW_OWNER,
+    GWL_EXSTYLE, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowTextLengthW,
+    GetWindowTextW, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindow,
+    IsWindowVisible, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SetForegroundWindow, SetWindowPos, ShowWindow, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+};
+use windows::core::{BOOL, PCWSTR, PWSTR};
 
 use crate::indexer::{lnk::ComGuard, to_wide};
 
 const CF_UNICODETEXT: u32 = 13;
+const FOCUS_INITIAL_DELAY: Duration = Duration::from_millis(50);
+const FOCUS_POLL_INTERVAL: Duration = Duration::from_millis(40);
+const FOCUS_MAX_WAIT: Duration = Duration::from_millis(2500);
+const FOCUS_FALLBACK_AFTER: Duration = Duration::from_millis(250);
+const FOCUS_RECHECK_DELAY: Duration = Duration::from_millis(80);
+
+/// `Send`-safe RAII wrapper for a Win32 process `HANDLE`.
+struct OwnedProc(isize);
+
+impl OwnedProc {
+    #[inline]
+    fn from_handle(handle: HANDLE) -> Option<Self> {
+        let raw = handle.0 as isize;
+        if raw == 0 || handle.is_invalid() {
+            None
+        } else {
+            Some(Self(raw))
+        }
+    }
+
+    #[inline]
+    fn as_handle(&self) -> HANDLE {
+        HANDLE(self.0 as *mut c_void)
+    }
+
+    #[inline]
+    fn pid(&self) -> Option<u32> {
+        let pid = unsafe { GetProcessId(self.as_handle()) };
+        (pid != 0).then_some(pid)
+    }
+
+    #[inline]
+    fn has_exited(&self) -> bool {
+        unsafe { WaitForSingleObject(self.as_handle(), 0) == WAIT_OBJECT_0 }
+    }
+}
+
+impl Drop for OwnedProc {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe {
+                let _ = CloseHandle(HANDLE(self.0 as *mut c_void));
+            }
+        }
+    }
+}
+
+/// Reliably restores (if minimized) and brings `hwnd` to the Win32 foreground.
+pub fn bring_window_to_foreground(hwnd: HWND) -> bool {
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return false;
+        }
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        } else if !IsWindowVisible(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+        if GetForegroundWindow() == hwnd {
+            return true;
+        }
+
+        let mut target_pid: u32 = 0;
+        let target_tid = GetWindowThreadProcessId(hwnd, Some(&mut target_pid));
+        let fg_hwnd = GetForegroundWindow();
+        let fg_tid = if !fg_hwnd.0.is_null() {
+            GetWindowThreadProcessId(fg_hwnd, None)
+        } else {
+            0
+        };
+        let my_tid = GetCurrentThreadId();
+
+        if target_pid != 0 {
+            let _ = AllowSetForegroundWindow(target_pid);
+        }
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        if GetForegroundWindow() == hwnd {
+            return true;
+        }
+
+        let was_topmost = (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
+
+        let attached_fg = fg_tid != 0 && fg_tid != my_tid
+            && AttachThreadInput(my_tid, fg_tid, true).as_bool();
+        let attached_target = target_tid != 0 && target_tid != my_tid && target_tid != fg_tid
+            && AttachThreadInput(my_tid, target_tid, true).as_bool();
+
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        );
+        if !was_topmost {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_NOTOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+        }
+        let _ = SetForegroundWindow(hwnd);
+
+        if attached_target {
+            let _ = AttachThreadInput(my_tid, target_tid, false);
+        }
+        if attached_fg {
+            let _ = AttachThreadInput(my_tid, fg_tid, false);
+        }
+
+        GetForegroundWindow() == hwnd
+    }
+}
+
+fn extract_exe_name_lower(target: &str) -> Option<String> {
+    let cleaned = target.trim().trim_matches('"');
+    if cleaned.is_empty() {
+        return None;
+    }
+    let name = Path::new(cleaned).file_name()?.to_str()?;
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".exe") {
+        Some(lower)
+    } else {
+        None
+    }
+}
+
+fn is_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked: u32 = 0;
+    let hr = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast::<c_void>(),
+            size_of::<u32>() as u32,
+        )
+    };
+    hr.is_ok() && cloaked != 0
+}
+
+fn is_candidate_top_window(hwnd: HWND, self_pid: u32, allow_iconic: bool) -> Option<(u32, isize)> {
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() {
+            return None;
+        }
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+            return None;
+        }
+        let has_owner = GetWindow(hwnd, GW_OWNER)
+            .map(|o| !o.0.is_null())
+            .unwrap_or(false);
+        if has_owner {
+            return None;
+        }
+        let iconic = IsIconic(hwnd).as_bool();
+        if is_cloaked(hwnd) && !(allow_iconic && iconic) {
+            return None;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || pid == self_pid {
+            return None;
+        }
+        let len = GetWindowTextLengthW(hwnd);
+        if len > 0 {
+            let mut buf = vec![0u16; len as usize + 1];
+            let written = GetWindowTextW(hwnd, &mut buf);
+            if written > 0 {
+                let title = String::from_utf16_lossy(&buf[..written as usize]);
+                if title == "Program Manager" {
+                    return None;
+                }
+            }
+        }
+        Some((pid, hwnd.0 as isize))
+    }
+}
+
+struct EnumCandidatesState {
+    self_pid: u32,
+    allow_iconic: bool,
+    out: Vec<(u32, isize)>,
+}
+
+unsafe extern "system" fn enum_candidates_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let state = unsafe { &mut *(lparam.0 as *mut EnumCandidatesState) };
+    if let Some(pair) = is_candidate_top_window(hwnd, state.self_pid, state.allow_iconic) {
+        state.out.push(pair);
+    }
+    BOOL(1)
+}
+
+fn enumerate_candidate_top_windows(self_pid: u32, allow_iconic: bool) -> Vec<(u32, isize)> {
+    let mut state = EnumCandidatesState {
+        self_pid,
+        allow_iconic,
+        out: Vec::new(),
+    };
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_candidates_proc),
+            LPARAM(&mut state as *mut EnumCandidatesState as isize),
+        );
+    }
+    state.out
+}
+
+fn snapshot_visible_top_windows(self_pid: u32) -> Vec<isize> {
+    enumerate_candidate_top_windows(self_pid, false)
+        .into_iter()
+        .map(|(_, hwnd_raw)| hwnd_raw)
+        .collect()
+}
+
+struct ChildPidState {
+    target_pid: u32,
+    matched: bool,
+}
+
+unsafe extern "system" fn enum_child_pid_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let state = unsafe { &mut *(lparam.0 as *mut ChildPidState) };
+    let mut pid: u32 = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    if pid == state.target_pid {
+        state.matched = true;
+        return BOOL(0);
+    }
+    BOOL(1)
+}
+
+fn window_matches_pid(hwnd: HWND, pid: u32) -> bool {
+    let mut top_pid: u32 = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut top_pid));
+    }
+    if top_pid == pid {
+        return true;
+    }
+    let mut state = ChildPidState {
+        target_pid: pid,
+        matched: false,
+    };
+    unsafe {
+        let _ = EnumChildWindows(
+            Some(hwnd),
+            Some(enum_child_pid_proc),
+            LPARAM(&mut state as *mut ChildPidState as isize),
+        );
+    }
+    state.matched
+}
+
+fn process_exe_name_lower(pid: u32) -> Option<String> {
+    let proc_handle =
+        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok() }?;
+    let owned = OwnedProc::from_handle(proc_handle)?;
+    let mut buf = [0u16; 512];
+    let mut len = buf.len() as u32;
+    let ok = unsafe {
+        QueryFullProcessImageNameW(
+            owned.as_handle(),
+            PROCESS_NAME_WIN32,
+            PWSTR::from_raw(buf.as_mut_ptr()),
+            &mut len,
+        )
+    };
+    if ok.is_err() || len == 0 {
+        return None;
+    }
+    let full = String::from_utf16_lossy(&buf[..len as usize]);
+    let name = Path::new(&full).file_name()?.to_str()?;
+    Some(name.to_ascii_lowercase())
+}
+
+fn spawn_focus_handoff(
+    luma_hwnd: Option<HWND>,
+    proc_handle: Option<OwnedProc>,
+    launched_pid: Option<u32>,
+    target_exe_lower: Option<String>,
+    pre_windows: Vec<isize>,
+) {
+    let luma_raw = luma_hwnd.map(|h| h.0 as isize);
+    let self_pid = unsafe { GetCurrentProcessId() };
+    let _ = thread::Builder::new()
+        .name("luma-focus".into())
+        .spawn(move || {
+            let luma_is_visible = || {
+                luma_raw
+                    .map(|raw| unsafe { IsWindowVisible(HWND(raw as *mut c_void)).as_bool() })
+                    .unwrap_or(false)
+            };
+
+            thread::sleep(FOCUS_INITIAL_DELAY);
+            let started = Instant::now();
+
+            while started.elapsed() < FOCUS_MAX_WAIT {
+                if luma_is_visible() {
+                    return;
+                }
+
+                let non_iconic = enumerate_candidate_top_windows(self_pid, false);
+
+                // Priority 1: Exact launched PID match (or UWP CoreWindow child PID).
+                let mut found: Option<HWND> = launched_pid.and_then(|pid| {
+                    non_iconic.iter().find_map(|(_, raw)| {
+                        let hwnd = HWND(*raw as *mut c_void);
+                        window_matches_pid(hwnd, pid).then_some(hwnd)
+                    })
+                });
+
+                // Priority 2: Any newly appeared visible non-cloaked top-level window.
+                if found.is_none() {
+                    found = non_iconic.iter().find_map(|(_, raw)| {
+                        (!pre_windows.contains(raw)).then_some(HWND(*raw as *mut c_void))
+                    });
+                }
+
+                // Priority 3: Single-instance fallback matching executable basename.
+                let proc_exited = proc_handle.as_ref().map(OwnedProc::has_exited).unwrap_or(false);
+                if found.is_none()
+                    && (started.elapsed() >= FOCUS_FALLBACK_AFTER || proc_exited)
+                    && let Some(ref exe_lower) = target_exe_lower
+                {
+                    let with_iconic = enumerate_candidate_top_windows(self_pid, true);
+                    found = with_iconic.iter().find_map(|(win_pid, raw)| {
+                        process_exe_name_lower(*win_pid)
+                            .filter(|name| name == exe_lower)
+                            .map(|_| HWND(*raw as *mut c_void))
+                    });
+                }
+
+                if let Some(cand) = found {
+                    let _ = bring_window_to_foreground(cand);
+                    thread::sleep(FOCUS_RECHECK_DELAY);
+                    if !luma_is_visible() && unsafe { GetForegroundWindow() } != cand {
+                        let _ = bring_window_to_foreground(cand);
+                    }
+                    return;
+                }
+
+                thread::sleep(FOCUS_POLL_INTERVAL);
+            }
+        });
+}
 
 /// Launches a Win32 executable/file via `ShellExecuteExW` or a UWP/MSIX app via
-/// `IApplicationActivationManager::ActivateApplication`.
+/// `IApplicationActivationManager::ActivateApplication`, granting and handing off
+/// foreground focus to the launched window.
 pub fn launch_target(
     target: &str,
     args: Option<&str>,
     working_dir: Option<&str>,
     elevated: bool,
     aumid: Option<&str>,
+    luma_hwnd: Option<HWND>,
 ) -> Result<(), String> {
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+    let pre_windows = snapshot_visible_top_windows(unsafe { GetCurrentProcessId() });
+
     if let Some(app_id) = aumid.map(str::trim).filter(|s| !s.is_empty()) {
-        return launch_uwp_aumid(app_id, args);
+        let pid = launch_uwp_aumid(app_id, args)?;
+        if pid != 0 {
+            unsafe {
+                let _ = AllowSetForegroundWindow(pid);
+            }
+        }
+        spawn_focus_handoff(
+            luma_hwnd,
+            None,
+            (pid != 0).then_some(pid),
+            None,
+            pre_windows,
+        );
+        return Ok(());
     }
 
     let target = target.trim();
@@ -41,10 +432,24 @@ pub fn launch_target(
         return Err("Target path is empty.".to_string());
     }
 
-    shell_execute(target, args, working_dir, elevated)
+    let proc_opt = shell_execute(target, args, working_dir, elevated)?;
+    let launched_pid = proc_opt.as_ref().and_then(OwnedProc::pid);
+    if let Some(pid) = launched_pid {
+        unsafe {
+            let _ = AllowSetForegroundWindow(pid);
+        }
+    }
+    spawn_focus_handoff(
+        luma_hwnd,
+        proc_opt,
+        launched_pid,
+        extract_exe_name_lower(target),
+        pre_windows,
+    );
+    Ok(())
 }
 
-fn launch_uwp_aumid(aumid: &str, args: Option<&str>) -> Result<(), String> {
+fn launch_uwp_aumid(aumid: &str, args: Option<&str>) -> Result<u32, String> {
     let _com = ComGuard::init_sta();
     let mgr: IApplicationActivationManager = unsafe {
         CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER)
@@ -61,7 +466,6 @@ fn launch_uwp_aumid(aumid: &str, args: Option<&str>) -> Result<(), String> {
     unsafe {
         mgr.ActivateApplication(PCWSTR::from_raw(aumid_w.as_ptr()), args_ptr, AO_NONE)
     }
-    .map(|_pid| ())
     .map_err(|e| format!("Failed to activate '{aumid}': {e}"))
 }
 
@@ -70,7 +474,7 @@ fn shell_execute(
     args: Option<&str>,
     working_dir: Option<&str>,
     elevated: bool,
-) -> Result<(), String> {
+) -> Result<Option<OwnedProc>, String> {
     let verb_w = to_wide(if elevated { "runas" } else { "open" });
     let file_w = to_wide(target);
     let args_w = args.filter(|s| !s.is_empty()).map(to_wide);
@@ -79,9 +483,9 @@ fn shell_execute(
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: if elevated {
-            SEE_MASK_UNICODE
+            SEE_MASK_UNICODE | SEE_MASK_NOCLOSEPROCESS
         } else {
-            SEE_MASK_UNICODE | SEE_MASK_FLAG_NO_UI
+            SEE_MASK_UNICODE | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOCLOSEPROCESS
         },
         lpVerb: PCWSTR::from_raw(verb_w.as_ptr()),
         lpFile: PCWSTR::from_raw(file_w.as_ptr()),
@@ -98,16 +502,24 @@ fn shell_execute(
     };
 
     unsafe { ShellExecuteExW(&mut info) }
-        .map_err(|e| format!("Failed to launch '{target}': {e}"))
+        .map_err(|e| format!("Failed to launch '{target}': {e}"))?;
+
+    Ok(OwnedProc::from_handle(info.hProcess))
 }
 
 /// Opens File Explorer with `path` selected using `SHOpenFolderAndSelectItems`,
-/// falling back to `explorer.exe /select,"<path>"` when needed.
-pub fn reveal_in_explorer(path: &str) -> Result<(), String> {
+/// falling back to `explorer.exe /select,"<path>"` when needed, and hands off
+/// foreground focus to Explorer.
+pub fn reveal_in_explorer(path: &str, luma_hwnd: Option<HWND>) -> Result<(), String> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
         return Err("Cannot reveal an empty path.".to_string());
     }
+
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+    let pre_windows = snapshot_visible_top_windows(unsafe { GetCurrentProcessId() });
 
     let _com = ComGuard::init_sta();
     let wide = to_wide(trimmed);
@@ -116,12 +528,28 @@ pub fn reveal_in_explorer(path: &str) -> Result<(), String> {
         let res = unsafe { SHOpenFolderAndSelectItems(pidl, None, 0) };
         unsafe { ILFree(Some(pidl)) };
         if res.is_ok() {
+            spawn_focus_handoff(
+                luma_hwnd,
+                None,
+                None,
+                Some("explorer.exe".to_string()),
+                pre_windows,
+            );
             return Ok(());
         }
     }
 
     let arg = format!("/select,\"{trimmed}\"");
-    shell_execute("explorer.exe", Some(&arg), None, false)
+    let proc_opt = shell_execute("explorer.exe", Some(&arg), None, false)?;
+    let launched_pid = proc_opt.as_ref().and_then(OwnedProc::pid);
+    spawn_focus_handoff(
+        luma_hwnd,
+        proc_opt,
+        launched_pid,
+        Some("explorer.exe".to_string()),
+        pre_windows,
+    );
+    Ok(())
 }
 
 struct ClipboardGuard;
@@ -259,5 +687,20 @@ mod tests {
         assert!(!is_safe_recycle_path("shell:AppsFolder\\Foo!App"));
         assert!(is_safe_recycle_path("C:\\Users\\milos-dev\\Downloads\\old_notes.txt"));
         assert!(is_safe_recycle_path("C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Broken.lnk"));
+    }
+
+    #[test]
+    fn extract_exe_name_lower_cases() {
+        assert_eq!(
+            extract_exe_name_lower(r#""C:\Program Files\Brave\brave.exe""#),
+            Some("brave.exe".to_string())
+        );
+        assert_eq!(
+            extract_exe_name_lower("explorer.EXE"),
+            Some("explorer.exe".to_string())
+        );
+        assert_eq!(extract_exe_name_lower("ms-settings:display"), None);
+        assert_eq!(extract_exe_name_lower(r"C:\Temp\notes.txt"), None);
+        assert_eq!(extract_exe_name_lower(""), None);
     }
 }
