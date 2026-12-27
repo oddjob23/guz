@@ -75,7 +75,10 @@ pub fn draw_perf_hud(
     width_dp: f32,
     height_dp: f32,
 ) {
-    let compact = height_dp < 190.0;
+    // Keep empty Compact single-bar mode completely unobstructed; only show once expanded.
+    if height_dp < 190.0 {
+        return;
+    }
     let rt: &ID2D1RenderTarget = dc;
     let bg = if tokens.is_dark {
         Color::rgba(13, 17, 25, 0.90)
@@ -94,67 +97,6 @@ pub fn draw_perf_hud(
     } else {
         tokens.danger
     };
-
-    // Compact mode: sleek inline pill tucked on the right side of the category strip (zero overlap).
-    if compact {
-        let mut line = StackBuf::<64>::new();
-        let _ = write!(
-            line,
-            "{:.0} fps · {:.1} MB · {:.1}%",
-            perf.fps.min(9999.0),
-            perf.working_set_mb,
-            perf.cpu_percent
-        );
-        let pill_w = (formats.measure_text_width(line.as_str(), &formats.mono_hud) + 28.0)
-            .clamp(120.0, (width_dp - 320.0).max(120.0));
-        let pill_h = 22.0;
-        let px = (width_dp - pill_w - 14.0).max(12.0);
-        let py = 58.0 + 8.0; // aligned inside the 38 dp category pill strip below SEARCH_BAR_H
-        let pill_rect = D2D_RECT_F {
-            left: px,
-            top: py,
-            right: px + pill_w,
-            bottom: py + pill_h,
-        };
-        let rr = D2D1_ROUNDED_RECT {
-            rect: pill_rect,
-            radiusX: 11.0,
-            radiusY: 11.0,
-        };
-        let bg_c = to_d2d_color(bg);
-        let border_c = to_d2d_color(border);
-        let dot_c = to_d2d_color(fps_color);
-        let dot = D2D1_ELLIPSE {
-            point: Vector2 {
-                x: px + 10.0,
-                y: py + pill_h * 0.5,
-            },
-            radiusX: 3.0,
-            radiusY: 3.0,
-        };
-        unsafe {
-            brush.SetColor(&bg_c);
-            rt.FillRoundedRectangle(&rr, brush);
-            brush.SetColor(&border_c);
-            rt.DrawRoundedRectangle(&rr, brush, 0.75, None);
-            brush.SetColor(&dot_c);
-            rt.FillEllipse(&dot, brush);
-        }
-        formats.draw_text(
-            dc,
-            brush,
-            &formats.mono_hud,
-            line.as_str(),
-            D2D_RECT_F {
-                left: px + 18.0,
-                top: py,
-                right: px + pill_w - 8.0,
-                bottom: py + pill_h,
-            },
-            tokens.text_secondary,
-        );
-        return;
-    }
 
     let hud_w = 236.0f32.min((width_dp - 28.0).max(160.0));
     let hud_h = 114.0;
@@ -234,102 +176,75 @@ pub fn draw_perf_hud(
         DWRITE_TEXT_ALIGNMENT_TRAILING,
     );
 
-    let spark_top;
-    let spark_bottom;
+    // Row 2: avg / p95 / p99 ms
+    line.clear();
+    let _ = write!(
+        line,
+        "avg {:.1}  p95 {:.1}  p99 {:.1} ms",
+        perf.avg_frame_ms, perf.p95_ms, perf.p99_ms
+    );
+    formats.draw_text(
+        dc,
+        brush,
+        &formats.mono_hud,
+        line.as_str(),
+        D2D_RECT_F {
+            left: inner_l,
+            top: y + 23.0,
+            right: inner_r,
+            bottom: y + 37.0,
+        },
+        tokens.text_secondary,
+    );
 
-    if compact {
-        line.clear();
-        let _ = write!(
-            line,
-            "{:.1}/{:.1}ms {:.1}MB Q{:.0}u",
-            perf.avg_frame_ms, perf.p95_ms, perf.working_set_mb, perf.query_us
-        );
-        formats.draw_text(
-            dc,
-            brush,
-            &formats.mono_hud,
-            line.as_str(),
-            D2D_RECT_F {
-                left: inner_l,
-                top: y + 22.0,
-                right: inner_r,
-                bottom: y + 36.0,
-            },
-            tokens.text_secondary,
-        );
-        spark_top = y + 40.0;
-        spark_bottom = y + hud_h - 8.0;
-    } else {
-        // Row 2: avg / p95 / p99 ms
-        line.clear();
-        let _ = write!(
-            line,
-            "avg {:.1}  p95 {:.1}  p99 {:.1} ms",
-            perf.avg_frame_ms, perf.p95_ms, perf.p99_ms
-        );
-        formats.draw_text(
-            dc,
-            brush,
-            &formats.mono_hud,
-            line.as_str(),
-            D2D_RECT_F {
-                left: inner_l,
-                top: y + 23.0,
-                right: inner_r,
-                bottom: y + 37.0,
-            },
-            tokens.text_secondary,
-        );
+    // Row 3: RAM WS / Priv MB + CPU %
+    line.clear();
+    let _ = write!(
+        line,
+        "RAM {:.1}/{:.1} MB   CPU {:.1}%",
+        perf.working_set_mb, perf.private_mb, perf.cpu_percent
+    );
+    formats.draw_text(
+        dc,
+        brush,
+        &formats.mono_hud,
+        line.as_str(),
+        D2D_RECT_F {
+            left: inner_l,
+            top: y + 37.0,
+            right: inner_r,
+            bottom: y + 51.0,
+        },
+        tokens.text_secondary,
+    );
 
-        // Row 3: RAM WS / Priv MB + CPU %
-        line.clear();
-        let _ = write!(
-            line,
-            "RAM {:.1}/{:.1} MB   CPU {:.1}%",
-            perf.working_set_mb, perf.private_mb, perf.cpu_percent
-        );
-        formats.draw_text(
-            dc,
-            brush,
-            &formats.mono_hud,
-            line.as_str(),
-            D2D_RECT_F {
-                left: inner_l,
-                top: y + 37.0,
-                right: inner_r,
-                bottom: y + 51.0,
-            },
-            tokens.text_secondary,
-        );
+    // Row 4: Query µs + Wake ms + Jank count
+    line.clear();
+    let _ = write!(
+        line,
+        "Q {:.0}us  W {:.1}ms  Jank {}",
+        perf.query_us, perf.wake_to_frame_ms, perf.jank_frames
+    );
+    formats.draw_text(
+        dc,
+        brush,
+        &formats.mono_hud,
+        line.as_str(),
+        D2D_RECT_F {
+            left: inner_l,
+            top: y + 51.0,
+            right: inner_r,
+            bottom: y + 66.0,
+        },
+        if perf.jank_frames == 0 {
+            tokens.text_muted
+        } else {
+            tokens.warning
+        },
+    );
 
-        // Row 4: Query µs + Wake ms + Jank count
-        line.clear();
-        let _ = write!(
-            line,
-            "Q {:.0}us  W {:.1}ms  Jank {}",
-            perf.query_us, perf.wake_to_frame_ms, perf.jank_frames
-        );
-        formats.draw_text(
-            dc,
-            brush,
-            &formats.mono_hud,
-            line.as_str(),
-            D2D_RECT_F {
-                left: inner_l,
-                top: y + 51.0,
-                right: inner_r,
-                bottom: y + 66.0,
-            },
-            if perf.jank_frames == 0 {
-                tokens.text_muted
-            } else {
-                tokens.warning
-            },
-        );
-
-        spark_top = y + 72.0;
-        spark_bottom = y + hud_h - 10.0;
-    }
+    let spark_top = y + 72.0;
+    let spark_bottom = y + hud_h - 10.0;
 
     // Real-time 60-bar frametime sparkline (max scale = 24 ms).
     let spark_h = (spark_bottom - spark_top).max(16.0);

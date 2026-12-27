@@ -268,7 +268,7 @@ pub enum UiMode {
 impl UiMode {
     pub fn target_height_dp(self) -> f32 {
         match self {
-            UiMode::Compact => 100.0,
+            UiMode::Compact => 58.0,
             UiMode::Search => 492.0,
             UiMode::ActionDrawer => 492.0,
             UiMode::MonitorControl => 540.0,

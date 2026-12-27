@@ -235,12 +235,12 @@ impl Renderer {
 
     #[inline]
     pub fn current_animated_height_dp(&self) -> f32 {
-        self.anim.window_height.value.clamp(60.0, self.height_dp.max(60.0))
+        self.anim.window_height.value.clamp(48.0, self.height_dp.max(48.0))
     }
 
     #[inline]
     pub fn snap_height_dp(&mut self, h_dp: f32) {
-        self.anim.window_height.snap(h_dp.clamp(60.0, self.height_dp.max(60.0)));
+        self.anim.window_height.snap(h_dp.clamp(48.0, self.height_dp.max(48.0)));
     }
 
     pub fn refresh_reduced_motion(&mut self) {
@@ -300,7 +300,7 @@ impl Renderer {
         hit_layout.clear();
 
         // Sync spring targets from the latest UiState snapshot.
-        let target_h = state.mode.target_height_dp().min(self.height_dp.max(100.0));
+        let target_h = state.mode.target_height_dp().min(self.height_dp.max(58.0));
         self.anim.set_target_height(target_h);
 
         if state.selected_index != self.last_selected || state.mode != self.last_mode {
@@ -325,7 +325,7 @@ impl Renderer {
         }
 
         let scale = self.surface.dpi_scale();
-        let card_h_dp = self.anim.window_height.value.clamp(72.0, self.height_dp.max(72.0));
+        let card_h_dp = self.anim.window_height.value.clamp(48.0, self.height_dp.max(48.0));
         let center_x_px = self.surface.width_px() as f32 * 0.5;
         let center_y_px = (card_h_dp * scale) * 0.5;
 
@@ -356,22 +356,9 @@ impl Renderer {
             &tokens,
             state,
             width_dp,
-            true,
+            show_body,
             hit_layout,
         );
-
-        if state.mode == UiMode::Compact {
-            draw_category_strip(
-                dc,
-                brush,
-                &self.formats,
-                &tokens,
-                state.active_category,
-                &self.anim,
-                width_dp,
-                hit_layout,
-            );
-        }
 
         if show_body {
             match state.mode {

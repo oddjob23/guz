@@ -715,7 +715,7 @@ impl LumaApp {
 
     fn sync_window_height_if_needed(&mut self) {
         let target_h_dp = self.state.mode.target_height_dp();
-        let target_h_px = (target_h_dp * self.dpi_scale).round().max(64.0) as u32;
+        let target_h_px = (target_h_dp * self.dpi_scale).round().max(48.0) as u32;
         if target_h_px != self.last_visible_height_px {
             let w_px = (self.width_dp * self.dpi_scale).round().max(1.0) as u32;
             self.last_visible_height_px = target_h_px;

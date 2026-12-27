@@ -59,7 +59,7 @@ impl Spring {
     /// Smooth vertical card height morph between UI modes.
     #[inline]
     pub const fn window_height() -> Self {
-        Self::new(100.0, 680.0, 52.0, 0.5)
+        Self::new(58.0, 680.0, 52.0, 0.5)
     }
 
     /// Sliding category filter pill horizontal position & width.
