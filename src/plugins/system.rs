@@ -475,7 +475,7 @@ const STATIC_COMMANDS: &[StaticSystemCmd] = &[
     StaticSystemCmd {
         id: "sys:services",
         title: "Services",
-        subtitle: "services.msc — manage Windows background services",
+        subtitle: "services.msc: manage Windows background services",
         keywords: "services msc daemon background windows",
         target: "services.msc",
         icon: BuiltinIcon::Settings,
@@ -487,7 +487,7 @@ const STATIC_COMMANDS: &[StaticSystemCmd] = &[
     StaticSystemCmd {
         id: "sys:devmgmt",
         title: "Device Manager",
-        subtitle: "devmgmt.msc — hardware and driver manager",
+        subtitle: "devmgmt.msc: hardware and driver manager",
         keywords: "device manager hardware drivers usb gpu devmgmt msc",
         target: "devmgmt.msc",
         icon: BuiltinIcon::Settings,
@@ -499,7 +499,7 @@ const STATIC_COMMANDS: &[StaticSystemCmd] = &[
     StaticSystemCmd {
         id: "sys:ncpa",
         title: "Network Connections",
-        subtitle: "ncpa.cpl — classic network adapters control panel",
+        subtitle: "ncpa.cpl: classic network adapters control panel",
         keywords: "network adapters ethernet wifi ncpa cpl",
         target: "ncpa.cpl",
         icon: BuiltinIcon::Settings,
@@ -511,7 +511,7 @@ const STATIC_COMMANDS: &[StaticSystemCmd] = &[
     StaticSystemCmd {
         id: "sys:sysdm",
         title: "System Properties",
-        subtitle: "sysdm.cpl — computer name, env vars, and performance",
+        subtitle: "sysdm.cpl: computer name, env vars, and performance",
         keywords: "system properties environment variables sysdm cpl",
         target: "sysdm.cpl",
         icon: BuiltinIcon::Settings,
@@ -637,7 +637,7 @@ impl SystemPlugin {
             && now.duration_since(at) <= CONFIRM_WINDOW
         {
             *guard = None;
-            return None; // Confirmed — proceed.
+            return None; // Confirmed; proceed.
         }
         *guard = Some((id, now));
         Some(ExecOutcome::ConfirmRequired { prompt })
@@ -1046,9 +1046,7 @@ fn within_one_edit(a: &[u8], b: &[u8]) -> bool {
     true
 }
 
-// ---------------------------------------------------------------------------
 // Process enumerator & killer (`kill <name>`)
-// ---------------------------------------------------------------------------
 
 struct ProcEntry {
     pid: u32,
@@ -1181,9 +1179,7 @@ fn restart_explorer() {
     let _ = Command::new(crate::launch::windows_system_exe("explorer.exe")).spawn();
 }
 
-// ---------------------------------------------------------------------------
 // Open Window Switcher (`win <title>`)
-// ---------------------------------------------------------------------------
 
 struct EnumWinState<'a> {
     self_pid: u32,
@@ -1276,9 +1272,7 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
     }
 }
 
-// ---------------------------------------------------------------------------
 // Dark Mode toggle (HKCU registry + WM_SETTINGCHANGE broadcast)
-// ---------------------------------------------------------------------------
 
 fn toggle_dark_mode() -> Result<bool, String> {
     let subkey = w!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize");

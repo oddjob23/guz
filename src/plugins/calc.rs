@@ -242,9 +242,7 @@ fn build_calc_item(
     }
 }
 
-// ---------------------------------------------------------------------------
 // Expression evaluator (Pratt parser)
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
 pub struct CalcEval {
@@ -607,9 +605,7 @@ fn is_integral_u32(v: f64) -> bool {
     v.is_finite() && v >= 0.0 && v <= u32::MAX as f64 && (v - v.round()).abs() < 1e-9
 }
 
-// ---------------------------------------------------------------------------
 // Percentage helper (`X% of Y`)
-// ---------------------------------------------------------------------------
 
 struct HelperResult {
     value: String,
@@ -646,9 +642,7 @@ fn eval_percent_of(expr: &str) -> Option<HelperResult> {
     })
 }
 
-// ---------------------------------------------------------------------------
 // Unit conversions
-// ---------------------------------------------------------------------------
 
 fn eval_unit_conversion(expr: &str) -> Option<HelperResult> {
     let lower = expr.trim().to_ascii_lowercase();
@@ -733,9 +727,7 @@ fn normalize_unit(raw: &str) -> Option<&'static str> {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Number formatting
-// ---------------------------------------------------------------------------
 
 fn normalize_zero(v: f64) -> f64 {
     if v.abs() < 1e-12 { 0.0 } else { v }
@@ -794,9 +786,7 @@ fn add_thousands_commas(s: &str) -> String {
     out
 }
 
-// ---------------------------------------------------------------------------
 // Hex color parsing + RGB -> HSL
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedColor {

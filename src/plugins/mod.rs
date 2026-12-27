@@ -193,9 +193,7 @@ impl PluginManager {
         self.files.shutdown();
     }
 
-    // -----------------------------------------------------------------------
     // Direct fast hooks for `src/app.rs`
-    // -----------------------------------------------------------------------
 
     pub fn on_clipboard_changed(&self, hwnd: HWND) {
         let _ = hwnd;

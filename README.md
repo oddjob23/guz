@@ -2,9 +2,9 @@
 
 **Ultra-lightweight native Rust Windows 11 launcher, utility bar, and display controller.**
 
-Built with pure Win32 + Direct2D + DirectWrite + DirectComposition — **no Electron, no WebView2, no async runtime, 0.00% idle CPU**, and under **1 MB** single-file binary with zero external runtime dependencies.
+Built with pure Win32 + Direct2D + DirectWrite + DirectComposition: **no Electron, no WebView2, no async runtime, 0.00% idle CPU**, and under **1 MB** single-file binary with zero external runtime dependencies.
 
-![Guz — Fast Native Windows 11 Launcher & Utility Bar](docs/assets/guz-hero.png)
+![Guz: Fast Native Windows 11 Launcher & Utility Bar](docs/assets/guz-hero.png)
 
 <table>
   <tr>
@@ -12,8 +12,8 @@ Built with pure Win32 + Direct2D + DirectWrite + DirectComposition — **no Elec
     <td><img src="docs/assets/guz-light-actions.png" alt="Guz Light Mode Accent Sync &amp; Action Drawer" /></td>
   </tr>
   <tr>
-    <td align="center"><sub><b>Monitor &amp; Display Control</b> — DDC/CI sliders, inputs, presets &amp; Easy Arrange</sub></td>
-    <td align="center"><sub><b>Windows Theme &amp; Accent Sync</b> — Light/Dark Mica + Hold-to-Delete Action Drawer</sub></td>
+    <td align="center"><sub><b>Monitor &amp; Display Control</b>: DDC/CI sliders, inputs, presets &amp; Easy Arrange</sub></td>
+    <td align="center"><sub><b>Windows Theme &amp; Accent Sync</b>: Light/Dark Mica + Hold-to-Delete Action Drawer</sub></td>
   </tr>
 </table>
 
@@ -21,15 +21,15 @@ Built with pure Win32 + Direct2D + DirectWrite + DirectComposition — **no Elec
 
 ## Features
 
-- **58 dp Spotlight Bar (`Alt+Space`)** — Pure single-line search bar when empty; expands smoothly only when searching or cycling categories (`←` / `→` or `Ctrl+1..7`).
-- **Fuzzy App, File & Settings Search** — Indexes Start Menu `.lnk` shortcuts, UWP/MSIX `shell:AppsFolder` apps, App Paths, and user folders (`Documents`, `Downloads`, `Desktop`) with typo tolerance and frecency ranking. Deduplicates Microsoft Store vs Win32 entries automatically.
-- **Built-In Windows Shortcut Hints** — Instead of duplicating OS features, searching `language`, `screenshot`, `emoji`, `snap`, `task manager`, or `shortcuts` surfaces native Windows 11 shortcuts (`Win+Space`, `Win+Shift+S`, `Win+.`, `Win+Z`, `Ctrl+Shift+Esc`) with alternates and one-click copy.
-- **Inline Calculator, Units & Color Swatches** — Instant math, hex/binary literals, unit conversions, DPI scaling helpers, and color previews (`#60a5fa`).
-- **Privacy-First Clipboard History (`clip` / `Ctrl+6`)** — 64-item ring buffer that automatically skips password-manager entries (`ExcludeClipboardContentFromMonitorProcessing`, `Clipboard Viewer Ignore` / KeePass, `CanIncludeInClipboardHistory = 0`, `CanUploadToCloudClipboard = 0`).
-- **Contextual Action Drawer (`Tab`)** — Reveal in Explorer, copy target path/AUMID, run elevated, and **press-and-hold (0.75 s) Recycle Bin delete** with safety guards (never deletes OS/drive/profile roots or wildcards).
-- **Safe Monitor & Display Control (`monitor`)** — Non-blocking DDC/CI brightness, contrast, volume, inputs, presets, and **Easy Arrange** window tiling on the active monitor. Read-only safe by default; blocks factory-reset VCP registers (`0x04/0x05/0x06/0x08/0x0A/0xB0`).
-- **Game Mode & Auto-Pause** — Event-driven `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` unregisters `Alt+Space` automatically in fullscreen/borderless games and any `disabled_apps` entry in `config.toml`, passing keys straight through to your game. Manual toggle in the tray menu and `Ctrl+,` Settings.
-- **Full Text-Input Shortcuts** — `Ctrl+A`, `Shift`/`Ctrl`/`Home`/`End` selection, `Ctrl+C`/`X`/`V`, `Ctrl+Backspace`/`Delete`, `Ctrl+Z`/`Y`, blinking caret synced to Windows `GetCaretBlinkTime()`.
+- **58 dp Spotlight Bar (`Alt+Space`):** Pure single-line search bar when empty; expands smoothly only when searching or cycling categories (`←` / `→` or `Ctrl+1..7`).
+- **Fuzzy App, File & Settings Search:** Indexes Start Menu `.lnk` shortcuts, UWP/MSIX `shell:AppsFolder` apps, App Paths, and user folders (`Documents`, `Downloads`, `Desktop`) with typo tolerance and frecency ranking. Deduplicates Microsoft Store vs Win32 entries automatically.
+- **Built-In Windows Shortcut Hints:** Instead of duplicating OS features, searching `language`, `screenshot`, `emoji`, `snap`, `task manager`, or `shortcuts` surfaces native Windows 11 shortcuts (`Win+Space`, `Win+Shift+S`, `Win+.`, `Win+Z`, `Ctrl+Shift+Esc`) with alternates and one-click copy.
+- **Inline Calculator, Units & Color Swatches:** Instant math, hex/binary literals, unit conversions, DPI scaling helpers, and color previews (`#60a5fa`).
+- **Privacy-First Clipboard History (`clip` / `Ctrl+6`):** 64-item ring buffer that automatically skips password-manager entries (`ExcludeClipboardContentFromMonitorProcessing`, `Clipboard Viewer Ignore` / KeePass, `CanIncludeInClipboardHistory = 0`, `CanUploadToCloudClipboard = 0`).
+- **Contextual Action Drawer (`Tab`):** Reveal in Explorer, copy target path/AUMID, run elevated, and **press-and-hold (0.75 s) Recycle Bin delete** with safety guards (never deletes OS/drive/profile roots or wildcards).
+- **Safe Monitor & Display Control (`monitor`):** Non-blocking DDC/CI brightness, contrast, volume, inputs, presets, and **Easy Arrange** window tiling on the active monitor. Read-only safe by default; blocks factory-reset VCP registers (`0x04/0x05/0x06/0x08/0x0A/0xB0`).
+- **Game Mode & Auto-Pause:** Event-driven `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` unregisters `Alt+Space` automatically in fullscreen/borderless games and any `disabled_apps` entry in `config.toml`, passing keys straight through to your game. Manual toggle in the tray menu and `Ctrl+,` Settings.
+- **Full Text-Input Shortcuts:** `Ctrl+A`, `Shift`/`Ctrl`/`Home`/`End` selection, `Ctrl+C`/`X`/`V`, `Ctrl+Backspace`/`Delete`, `Ctrl+Z`/`Y`, blinking caret synced to Windows `GetCaretBlinkTime()`.
 
 ---
 
@@ -55,7 +55,7 @@ Built with pure Win32 + Direct2D + DirectWrite + DirectComposition — **no Elec
 Download `GuzSetup-vX.Y.Z-x64.exe` from GitHub Releases (installs to `%LocalAppData%\Programs\Guz`, no admin UAC required, optional *Start with Windows* checkbox).
 
 ### Option 2: Portable ZIP
-Download `guz-vX.Y.Z-win64.zip`, verify its SHA-256 against `SHA256SUMS.txt`, extract, and run `guz.exe`. Links static CRT — no VC++ Redistributable required.
+Download `guz-vX.Y.Z-win64.zip`, verify its SHA-256 against `SHA256SUMS.txt`, extract, and run `guz.exe`. Links static CRT, so no VC++ Redistributable is required.
 
 ### Option 3: Build from Source
 Requires Windows 11 (x64), Rust Edition 2024 (`x86_64-pc-windows-msvc`), and MSVC Build Tools / Windows SDK (`rc.exe`).
@@ -100,11 +100,11 @@ Measured on every build via `scripts\perf_report.ps1` and tracked in [`PERF_BUDG
 
 ## Security & Privacy
 
-- **100% local & offline** — zero network calls, zero telemetry, zero analytics.
-- **No personal paths in binaries** — release builds strip debug directories (`/DEBUG:NONE`) and remap local source/user paths (`--remap-path-prefix`).
-- **OneDrive-safe previews** — skips cloud-only `OFFLINE` / `RECALL_ON_DATA_ACCESS` files so typing never stalls on downloads.
-- **Safe deletion** — Recycle Bin only (`FOF_ALLOWUNDO`), rejects drive/OS/profile roots and wildcards, requires 0.75 s press-and-hold.
-- **Hardware-safe DDC/CI** — never probes/writes factory reset registers or undocumented vendor codes on unknown monitors.
+- **100% local & offline:** zero network calls, zero telemetry, zero analytics.
+- **No personal paths in binaries:** release builds strip debug directories (`/DEBUG:NONE`) and remap local source/user paths (`--remap-path-prefix`).
+- **OneDrive-safe previews:** skips cloud-only `OFFLINE` / `RECALL_ON_DATA_ACCESS` files so typing never stalls on downloads.
+- **Safe deletion:** Recycle Bin only (`FOF_ALLOWUNDO`), rejects drive/OS/profile roots and wildcards, requires 0.75 s press-and-hold.
+- **Hardware-safe DDC/CI:** never probes/writes factory reset registers or undocumented vendor codes on unknown monitors.
 
 ## License
 

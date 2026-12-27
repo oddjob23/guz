@@ -6,19 +6,19 @@ Windows applies two checks to downloaded executables:
 
 ## Already Built Into Guz
 - **Embedded PE `.rsrc` section** (`build.rs`, `assets/guz.rc`, `assets/guz.manifest`, `assets/guz.ico`) with `VS_VERSION_INFO`, multi-size icon (16/32/48/256 px), Windows 10/11 `<supportedOS>`, `PerMonitorV2` DPI, `longPathAware`, and `asInvoker` manifest.
-- **Static VC runtime (`+crt-static`)** — zero dependency on `VCRUNTIME140.dll`, runs on clean Windows 11 machines.
-- **Stripped debug info & remapped paths** (`/DEBUG:NONE`, `--remap-path-prefix`) — zero local usernames or PDB paths embedded in `guz.exe`.
+- **Static VC runtime (`+crt-static`):** zero dependency on `VCRUNTIME140.dll`, runs on clean Windows 11 machines.
+- **Stripped debug info & remapped paths** (`/DEBUG:NONE`, `--remap-path-prefix`): zero local usernames or PDB paths embedded in `guz.exe`.
 - **Absolute `%SystemRoot%` paths** for `shutdown.exe`, `ipconfig.exe`, and `explorer.exe` (prevents CWE-426 binary planting).
-- **No UPX / packers** — uncompressed ~860 KB native PE.
-- **Per-user Inno Setup installer** (`installer/guz.iss`) — installs to `%LocalAppData%\Programs\Guz` without admin UAC, optional autostart, clean uninstall.
+- **No UPX / packers:** uncompressed ~1 MB native PE.
+- **Per-user Inno Setup installer** (`installer/guz.iss`): installs to `%LocalAppData%\Programs\Guz` without admin UAC, optional autostart, clean uninstall.
 - **SHA-256 checksums** (`dist/SHA256SUMS.txt`) generated automatically on every release.
 
 ## Recommended Publishing Steps
 
 ### 1. Code Signing (Eliminates SmartScreen Popups)
-- **Free for open source — SignPath Foundation:** https://signpath.io/foundation/
+- **Free for open source (SignPath Foundation):** https://signpath.io/foundation/
   - Requires a public OSI-licensed GitHub repo (MIT qualifies) and reproducible builds via GitHub Actions (`.github/workflows/release.yml` is already set up with a commented SignPath step).
-- **Low-cost instant trust — Microsoft Trusted Signing (~$9.99/mo):** https://azure.microsoft.com/en-us/products/trusted-signing
+- **Low-cost instant trust (Microsoft Trusted Signing, ~$9.99/mo):** https://azure.microsoft.com/en-us/products/trusted-signing
   - Grants immediate SmartScreen reputation from release #1.
 - **Microsoft Store (`runFullTrust` MSIX, ~$19 one-time):** Microsoft signs the package and handles automatic updates.
 

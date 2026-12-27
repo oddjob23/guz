@@ -561,9 +561,9 @@ impl GuzApp {
                 } else if id == "setting:manual-pause" {
                     let paused = toggle_hotkey_manual_pause_hwnd(self.hwnd);
                     self.set_toast(if paused {
-                        "Game Mode ON — hotkey paused"
+                        "Game Mode ON: hotkey paused"
                     } else {
-                        "Game Mode OFF — hotkey resumed"
+                        "Game Mode OFF: hotkey resumed"
                     });
                 } else {
                     self.plugins.set_enabled(id, new_val);

@@ -121,7 +121,7 @@ Never guess writes when discovering a monitor's VCP map. Follow this strictly **
 ### Why Reset & Unverified `0xE0..0xFF` Writes Must Stay Blocked
 
 - **Factory/reset and momentary codes (`0x04`, `0x05`, `0x06`, `0x08`, `0x0A`, `0xB0`):** These codes trigger factory resets, luminance/color resets, geometry resets, or momentary scaler commands. Probing or writing them blindly can wipe user calibration or disrupt the active display session.
-- **Unverified vendor-specific codes (`0xE0..0xFF`):** Vendor ranges vary across scaler chips and firmware revisions. Undocumented writes in `0xE0..0xFF` can alter factory calibration LUTs, service menus, OSD lock states, or USB standby behavior. Profiles must list these as read-only or `experimental: true` — runtime writes stay disabled unless a user explicitly opts in via `%AppData%\guz\monitor_profiles.toml` (e.g., `allow_experimental_kvm = true` or `allow_experimental_pbp = true`).
+- **Unverified vendor-specific codes (`0xE0..0xFF`):** Vendor ranges vary across scaler chips and firmware revisions. Undocumented writes in `0xE0..0xFF` can alter factory calibration LUTs, service menus, OSD lock states, or USB standby behavior. Profiles must list these as read-only or `experimental: true`; runtime writes stay disabled unless a user explicitly opts in via `%AppData%\guz\monitor_profiles.toml` (e.g., `allow_experimental_kvm = true` or `allow_experimental_pbp = true`).
 - **Firmware flashing is permanently out of scope.** Do not propose or implement monitor firmware flashing; leave updates to the vendor's official signed updater.
 
 ### Common Quirks to Watch For and Document
@@ -131,7 +131,7 @@ Never guess writes when discovering a monitor's VCP map. Follow this strictly **
 | **`0x60` duplicate high byte** | DP 1 reads back as `0x0F0F` instead of `0x000F` | Set `vcp_60_duplicate_high_byte: true` (`mask_vcp_60_low_byte = true` in TOML); mask reads with `& 0xFF` and write only the low byte |
 | **Bogus `max` on `0x60`** | Reports `max = 0x0E` even though active DP 1 is `0x0F` | Set `ignore_vcp_60_max: true` so valid ports aren't rejected by range checks |
 | **Broken capabilities string** | `GetCapabilitiesStringLength` fails 100% with `0xC0262589`/`0xC026258B` on RX 580 + DP HDR + DDPM | Set `skip_caps_string: true` and list the failing GPU/driver combo under `caps_string_unreliable_on` |
-| **Transient I2C/AUX errors** | `0xD6` failed attempt 1 (`0xC0262589`), succeeded retry 2 | Document `retry_on_errors`, `min_command_spacing_ms` (50–100 ms), and `max_retries` |
+| **Transient I2C/AUX errors** | `0xD6` failed attempt 1 (`0xC0262589`), succeeded retry 2 | Document `retry_on_errors`, `min_command_spacing_ms` (50 to 100 ms), and `max_retries` |
 | **Non-MCCS value ranges** | `0x66` ALS reports `cur = 1, max = 1` instead of MCCS `1/2` | Keep marked `experimental: true` until confirmed via OSD toggle diff |
 | **Missing optional features** | `0x8D` Audio Mute returns `0xC0262584` (3.5 mm line-out only) | List under `features.unsupported` |
 

@@ -164,7 +164,7 @@ features:
       opt_in_key: "allow_experimental_pbp"
       note: "PBP/PIP mode & layout (0x00 = disabled); verify via OSD diff."
 
-  # Live readable but undocumented Dell proprietary registers — keep read-only / do not guess writes.
+  # Live readable but undocumented Dell proprietary registers; keep read-only / do not guess writes.
   undocumented_readable_do_not_write:
     - "0xE0"
     - "0xE2"

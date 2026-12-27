@@ -892,9 +892,7 @@ fn leak_static_input_label(idx: usize, label: &str) -> &'static str {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Central DDC/CI safety gate (NEVER auto-write resets or undocumented 0xE0..0xFF)
-// ---------------------------------------------------------------------------
 
 fn is_write_allowed(code: u8, profile: &MonitorProfileConfig, probe_only: bool) -> bool {
     if probe_only {
@@ -912,9 +910,7 @@ fn is_write_allowed(code: u8, profile: &MonitorProfileConfig, probe_only: bool) 
     )
 }
 
-// ---------------------------------------------------------------------------
 // Background DDC/CI worker thread (serialized, spaced, retried, coalesced)
-// ---------------------------------------------------------------------------
 
 struct DiscoveredMonitor {
     guard: PhysicalMonitorGuard,
@@ -1439,9 +1435,7 @@ fn write_preset_safe(
     write_vcp_raw_with_retry(hphys, VCP_COLOR_PRESET, target, prof, probe_only, last_io)
 }
 
-// ---------------------------------------------------------------------------
 // Monitor discovery & EDID PnP extraction
-// ---------------------------------------------------------------------------
 
 struct EnumMonItem {
     hmonitor: HMONITOR,
@@ -1572,9 +1566,7 @@ fn post_monitor_state(hwnd_raw: isize) {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Pure Win32 Easy Arrange window tiling
-// ---------------------------------------------------------------------------
 
 struct TileEnumState {
     self_pid: u32,

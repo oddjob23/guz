@@ -564,11 +564,11 @@ impl WindowHost {
 
         if let Some(tray) = &self.tray {
             let tip = if manual {
-                "Guz — Paused (Game Mode)"
+                "Guz (Paused: Game Mode)"
             } else if auto_reason == Some("excluded_app") {
-                "Guz — Auto-paused (Excluded app)"
+                "Guz (Auto-paused: Excluded app)"
             } else if auto_reason == Some("fullscreen") {
-                "Guz — Auto-paused (Fullscreen)"
+                "Guz (Auto-paused: Fullscreen)"
             } else {
                 "Guz"
             };
