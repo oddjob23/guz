@@ -14,7 +14,7 @@ use crate::core::{
 };
 use crate::icons::{IconLoader, IconTile};
 use crate::indexer::{Indexer, IndexerConfig, build_synthetic_index, path_bins::PathScanConfig};
-use crate::launch::{copy_text_to_clipboard, launch_target, reveal_in_explorer};
+use crate::launch::{copy_text_to_clipboard, launch_target, move_to_recycle_bin, reveal_in_explorer};
 use crate::matcher::{FrecencyStore, FuzzyMatcher};
 use crate::perf::{
     FrameTracker, ProcessSampler, SPARKLINE_LEN, SmokeBreakdown, qpc_frequency, qpc_now_ticks,
@@ -24,8 +24,8 @@ use crate::plugins::PluginManager;
 use crate::render::{HitLayout, Renderer};
 use crate::settings::{AppConfig, MonitorProfileConfig, ThemeMode, load_config, load_monitor_profiles, save_config};
 use crate::window::{
-    DEFAULT_WIDTH_DP, HotkeyRegistration, WM_APP_CARET_BLINK, WM_APP_OPEN_SETTINGS,
-    WM_APP_SELECT_CATEGORY, WindowCallbacks, WindowHost, active_monitor_geometry,
+    DEFAULT_WIDTH_DP, HotkeyRegistration, WM_APP_CARET_BLINK, WM_APP_ENTER_UP,
+    WM_APP_OPEN_SETTINGS, WM_APP_SELECT_CATEGORY, WindowCallbacks, WindowHost, active_monitor_geometry,
     acquire_single_instance, clear_hwnd_input, dpi_scale_for_hwnd, enable_per_monitor_dpi_v2,
     hide_hwnd, is_hwnd_visible, resize_hwnd_px, select_all_hwnd_input, set_caret_blink_timer,
     set_hwnd_input, set_perf_hud_timer, set_prefer_horizontal_adjust_hwnd,
@@ -34,6 +34,14 @@ use crate::window::{
 
 const MAX_VISIBLE_ROWS: usize = 6;
 const SLIDER_STEP: i32 = 5;
+const HOLD_DELETE_DURATION_S: f32 = 0.75;
+
+#[derive(Clone, Copy)]
+struct HoldDelete {
+    action_idx: usize,
+    started: Instant,
+    via_mouse: bool,
+}
 
 pub struct LumaApp {
     hwnd: HWND,
@@ -57,6 +65,7 @@ pub struct LumaApp {
     dpi_scale: f32,
     qpc_freq: f64,
     dragging_slider: Option<usize>,
+    hold_delete: Option<HoldDelete>,
     last_visible_height_px: u32,
     suppress_auto_hide: bool,
     force_dirty: bool,
@@ -142,6 +151,7 @@ impl LumaApp {
             dpi_scale,
             qpc_freq: qpc_frequency(),
             dragging_slider: None,
+            hold_delete: None,
             last_visible_height_px: init_height_px,
             suppress_auto_hide: false,
             force_dirty: true,
@@ -213,10 +223,63 @@ impl LumaApp {
         wake_message_loop_hwnd(self.hwnd);
     }
 
+    fn cancel_hold_delete(&mut self, show_hint_if_early: bool) {
+        if let Some(hold) = self.hold_delete.take() {
+            self.state.hold_action_progress = None;
+            if show_hint_if_early && hold.started.elapsed() >= Duration::from_millis(100) {
+                self.set_toast("Hold longer to confirm");
+            }
+            self.force_dirty = true;
+        }
+    }
+
+    fn execute_confirmed_remove(&mut self) {
+        let Some(item) = self.state.results.get(self.state.selected_index).cloned() else {
+            return;
+        };
+        if item.plugin_id == "apps" {
+            let snap = self.indexer.snapshot();
+            let is_broken = snap
+                .entries
+                .iter()
+                .find(|e| e.id == item.id)
+                .map(|e| e.kind == crate::core::AppKind::BrokenShortcut)
+                .unwrap_or(false);
+            if is_broken {
+                let lnk_path = item.id.strip_prefix("lnk:").unwrap_or(&item.id);
+                match move_to_recycle_bin(lnk_path) {
+                    Ok(()) => {
+                        self.indexer.trigger_reindex();
+                        self.set_mode(UiMode::Search);
+                        self.set_toast("Broken shortcut moved to Recycle Bin");
+                    }
+                    Err(e) => self.set_toast(format!("Delete failed: {e}")),
+                }
+            } else {
+                self.handle_outcome(ExecOutcome::Launch {
+                    target: "ms-settings:appsfeatures".to_string(),
+                    args: None,
+                    working_dir: None,
+                    elevated: false,
+                    aumid: None,
+                });
+            }
+            return;
+        }
+        let outcome = self
+            .plugins
+            .execute(&item.plugin_id, &item.id, ActionKind::Remove);
+        self.handle_outcome(outcome);
+        if item.plugin_id == "files" && self.state.mode == UiMode::ActionDrawer {
+            self.set_mode(UiMode::Search);
+        }
+    }
+
     fn begin_hide(&mut self) {
         if !is_hwnd_visible(self.hwnd) {
             return;
         }
+        self.cancel_hold_delete(false);
         self.dragging_slider = None;
         self.renderer.anim.pause_clock();
         self.finish_hide();
@@ -392,6 +455,19 @@ impl LumaApp {
         } else {
             action
         };
+
+        if self.state.mode == UiMode::ActionDrawer && effective_action == ActionKind::Remove {
+            let idx = self.state.selected_action;
+            self.hold_delete = Some(HoldDelete {
+                action_idx: idx,
+                started: Instant::now(),
+                via_mouse: false,
+            });
+            self.state.hold_action_progress = Some((idx, 0.01));
+            self.force_dirty = true;
+            wake_message_loop_hwnd(self.hwnd);
+            return;
+        }
 
         if item.plugin_id == "apps" {
             let outcome = match effective_action {
@@ -592,6 +668,7 @@ impl WindowCallbacks for LumaApp {
                 }
             }
             WindowCommand::QueryChanged(text, caret, anchor) => {
+                self.cancel_hold_delete(false);
                 let text_changed = self.state.query != text;
                 self.state.query = text;
                 self.state.caret = caret;
@@ -605,6 +682,7 @@ impl WindowCallbacks for LumaApp {
                 }
             }
             WindowCommand::MoveSelection(delta) => {
+                self.cancel_hold_delete(false);
                 if self.state.mode == UiMode::ActionDrawer {
                     let count = self
                         .state
@@ -663,6 +741,7 @@ impl WindowCallbacks for LumaApp {
                 }
             }
             WindowCommand::ToggleActionDrawer => {
+                self.cancel_hold_delete(false);
                 if self.state.mode == UiMode::ActionDrawer {
                     self.set_mode(UiMode::Search);
                 } else if self
@@ -710,6 +789,7 @@ impl WindowCallbacks for LumaApp {
                 }
             }
             WindowCommand::Escape => {
+                self.cancel_hold_delete(false);
                 if self.state.mode == UiMode::ActionDrawer {
                     self.set_mode(UiMode::Search);
                 } else if matches!(self.state.mode, UiMode::MonitorControl | UiMode::Settings | UiMode::Clipboard)
@@ -847,7 +927,25 @@ impl WindowCallbacks for LumaApp {
         }
         if let Some(action_idx) = self.hit_layout.hit_action(x_dp, y_dp) {
             self.state.selected_action = action_idx;
-            self.execute_action(ActionKind::Primary);
+            let is_remove = self
+                .state
+                .results
+                .get(self.state.selected_index)
+                .and_then(|r| r.actions.get(action_idx))
+                .map(|a| a.kind == ActionKind::Remove)
+                .unwrap_or(false);
+            if is_remove {
+                self.hold_delete = Some(HoldDelete {
+                    action_idx,
+                    started: Instant::now(),
+                    via_mouse: true,
+                });
+                self.state.hold_action_progress = Some((action_idx, 0.01));
+                self.force_dirty = true;
+                wake_message_loop_hwnd(self.hwnd);
+            } else {
+                self.execute_action(ActionKind::Primary);
+            }
             return;
         }
         if let Some(row_idx) = self.hit_layout.hit_result(x_dp, y_dp) {
@@ -862,6 +960,11 @@ impl WindowCallbacks for LumaApp {
 
     fn on_mouse_up(&mut self) {
         self.dragging_slider = None;
+        if let Some(hold) = self.hold_delete
+            && hold.via_mouse
+        {
+            self.cancel_hold_delete(true);
+        }
     }
 
     fn on_mouse_wheel(&mut self, delta: i32) {
@@ -894,6 +997,13 @@ impl WindowCallbacks for LumaApp {
             WM_APP_OPEN_SETTINGS => {
                 self.set_mode(UiMode::Settings);
             }
+            WM_APP_ENTER_UP => {
+                if let Some(hold) = self.hold_delete
+                    && !hold.via_mouse
+                {
+                    self.cancel_hold_delete(true);
+                }
+            }
             WM_APP_SELECT_CATEGORY => {
                 if let Some(&cat) = Category::PILLS.get(wparam.0) {
                     self.state.active_category = cat;
@@ -918,6 +1028,19 @@ impl WindowCallbacks for LumaApp {
         self.maybe_sample_hud_metrics();
         self.sync_window_height_if_needed();
 
+        let mut holding_delete = false;
+        if let Some(hold) = self.hold_delete {
+            let progress = (hold.started.elapsed().as_secs_f32() / HOLD_DELETE_DURATION_S).clamp(0.0, 1.0);
+            if progress >= 1.0 {
+                self.hold_delete = None;
+                self.state.hold_action_progress = None;
+                self.execute_confirmed_remove();
+            } else {
+                self.state.hold_action_progress = Some((hold.action_idx, progress));
+                holding_delete = true;
+            }
+        }
+
         let metrics = self.sampler.last();
         let snap = self.frame_tracker.snapshot(&metrics);
         self.frame_tracker.copy_sparkline(&mut self.sparkline_buf);
@@ -935,10 +1058,10 @@ impl WindowCallbacks for LumaApp {
             self.finish_hide();
             return false;
         }
-        if !still_animating {
+        if !still_animating && !holding_delete {
             self.frame_tracker.pause_idle();
         }
-        still_animating || self.force_dirty
+        still_animating || holding_delete || self.force_dirty
     }
 
     fn on_resize(&mut self, width_px: u32, height_px: u32, dpi_scale: f32) {

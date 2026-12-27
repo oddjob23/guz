@@ -485,6 +485,7 @@ pub fn draw_search_body(
                 tokens,
                 selected,
                 state.selected_action,
+                state.hold_action_progress,
                 preview_rect,
                 hit,
             );
@@ -1327,6 +1328,7 @@ fn draw_action_drawer(
     tokens: &ThemeTokens,
     item: &ResultItem,
     selected_action: usize,
+    hold_progress: Option<(usize, f32)>,
     rect: D2D_RECT_F,
     hit: &mut HitLayout,
 ) {
@@ -1366,19 +1368,45 @@ fn draw_action_drawer(
         hit.action_rows.push((idx, r));
 
         let is_sel = idx == selected_action;
-        if is_sel {
+        let is_danger = act.kind == ActionKind::Remove;
+        let active_hold = hold_progress.and_then(|(hi, p)| if hi == idx { Some(p.clamp(0.0, 1.0)) } else { None });
+        if is_sel || active_hold.is_some() {
             let rr = D2D1_ROUNDED_RECT {
                 rect: r,
                 radiusX: 8.0,
                 radiusY: 8.0,
             };
-            let bg = to_d2d_color(tokens.selection_fill);
-            let bd = to_d2d_color(with_alpha(tokens.accent, 0.28));
+            let bg = to_d2d_color(if is_danger {
+                with_alpha(tokens.danger, 0.12)
+            } else {
+                tokens.selection_fill
+            });
+            let bd = to_d2d_color(if is_danger {
+                with_alpha(tokens.danger, if active_hold.is_some() { 0.78 } else { 0.36 })
+            } else {
+                with_alpha(tokens.accent, 0.28)
+            });
             unsafe {
                 brush.SetColor(&bg);
                 rt.FillRoundedRectangle(&rr, brush);
+                if let Some(prog) = active_hold {
+                    let fill_w = ((r.right - r.left) * prog).max(8.0);
+                    let prog_rr = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: r.left,
+                            top: r.top,
+                            right: (r.left + fill_w).min(r.right),
+                            bottom: r.bottom,
+                        },
+                        radiusX: 8.0,
+                        radiusY: 8.0,
+                    };
+                    let fill_c = to_d2d_color(with_alpha(tokens.danger, 0.36));
+                    brush.SetColor(&fill_c);
+                    rt.FillRoundedRectangle(&prog_rr, brush);
+                }
                 brush.SetColor(&bd);
-                rt.DrawRoundedRectangle(&rr, brush, 0.75, None);
+                rt.DrawRoundedRectangle(&rr, brush, if active_hold.is_some() { 1.1 } else { 0.75 }, None);
             }
         }
 
@@ -1403,8 +1431,17 @@ fn draw_action_drawer(
             right = k_rect.left - 8.0;
         }
 
-        if let Some(badge) = act.badge.as_deref() {
-            let is_warn = matches!(act.kind, ActionKind::KillProcess | ActionKind::RestartProcess);
+        let is_danger = act.kind == ActionKind::Remove;
+        let is_warn = matches!(act.kind, ActionKind::KillProcess | ActionKind::RestartProcess);
+        let mut hold_badge_buf = StackBuf::<16>::new();
+        let display_badge = if let Some((_, p)) = hold_progress.filter(|(hi, _)| *hi == idx) {
+            let _ = write!(hold_badge_buf, "{}%", (p.clamp(0.0, 1.0) * 100.0).round() as u32);
+            Some(hold_badge_buf.as_str())
+        } else {
+            act.badge.as_deref()
+        };
+
+        if let Some(badge) = display_badge {
             let bw = (formats.measure_text_width(badge, &formats.badge) + 12.0).clamp(36.0, 96.0);
             let b_rect = D2D_RECT_F {
                 left: right - bw,
@@ -1418,17 +1455,23 @@ fn draw_action_drawer(
                 formats,
                 b_rect,
                 badge,
-                if is_warn {
+                if is_danger {
+                    with_alpha(tokens.danger, 0.18)
+                } else if is_warn {
                     with_alpha(tokens.warning, 0.20)
                 } else {
                     tokens.keycap_fill
                 },
-                if is_warn {
+                if is_danger {
+                    with_alpha(tokens.danger, 0.44)
+                } else if is_warn {
                     with_alpha(tokens.warning, 0.40)
                 } else {
                     tokens.keycap_border
                 },
-                if is_warn {
+                if is_danger {
+                    tokens.danger
+                } else if is_warn {
                     tokens.warning
                 } else {
                     tokens.text_secondary
@@ -1449,7 +1492,9 @@ fn draw_action_drawer(
                 right: right.max(icon_r.right + 24.0),
                 bottom: y + row_h,
             },
-            if matches!(act.kind, ActionKind::KillProcess) {
+            if is_danger {
+                tokens.danger
+            } else if matches!(act.kind, ActionKind::KillProcess) {
                 tokens.warning
             } else {
                 tokens.text_primary

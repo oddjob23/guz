@@ -41,7 +41,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_SHOWWINDOW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TranslateMessage, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLIPBOARDUPDATE, WM_CLOSE,
     WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_HOTKEY, WM_IME_COMPOSITION,
-    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL, WM_MOUSEMOVE,
+    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL,
+    WM_MOUSEMOVE,
     WM_NCCALCSIZE,
     WM_PAINT, WM_QUIT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN,
     WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
@@ -65,6 +66,8 @@ pub const TIMER_CARET_BLINK: usize = 2;
 pub const WM_APP_CARET_BLINK: u32 = 0x8013;
 /// Emitted through `on_app_message` when `Ctrl+,` requests Luma Settings.
 pub const WM_APP_OPEN_SETTINGS: u32 = 0x8014;
+/// Emitted through `on_app_message` when `Enter` is released (cancels press-and-hold delete).
+pub const WM_APP_ENTER_UP: u32 = 0x8015;
 
 /// Acquires the single-instance mutex (`Local\LumaLauncherSingleInstance`).
 /// If another instance is already running, posts `WM_APP_TOGGLE_OVERLAY` to it and returns `None`.
@@ -773,11 +776,27 @@ unsafe extern "system" fn wndproc(
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let vk = (wparam.0 & 0xFFFF) as u16;
+            let is_repeat = (lparam.0 & (1 << 30)) != 0;
+            if vk == VK_RETURN.0 && is_repeat {
+                return LRESULT(0);
+            }
             let ctrl = key_down(VK_CONTROL.0);
             let shift = key_down(VK_SHIFT.0);
             let alt = key_down(VK_MENU.0);
 
             if handle_key(hwnd, state, vk, ctrl, shift, alt) {
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_KEYUP => {
+            let vk = (wparam.0 & 0xFFFF) as u16;
+            if vk == VK_RETURN.0 {
+                state.push(PendingEvent::AppMessage(
+                    WM_APP_ENTER_UP,
+                    WPARAM(0),
+                    LPARAM(0),
+                ));
                 return LRESULT(0);
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }

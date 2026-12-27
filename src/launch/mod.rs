@@ -11,9 +11,10 @@ use windows::Win32::System::DataExchange::{
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::UI::Shell::{
-    AO_NONE, ApplicationActivationManager, IApplicationActivationManager, ILCreateFromPathW,
-    ILFree, SEE_MASK_FLAG_NO_UI, SEE_MASK_UNICODE, SHELLEXECUTEINFOW, SHOpenFolderAndSelectItems,
-    ShellExecuteExW,
+    AO_NONE, ApplicationActivationManager, FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
+    FOF_NOERRORUI, FOF_SILENT, IApplicationActivationManager, ILCreateFromPathW, ILFree,
+    SEE_MASK_FLAG_NO_UI, SEE_MASK_UNICODE, SHELLEXECUTEINFOW, SHFILEOPSTRUCTW, SHFileOperationW,
+    SHOpenFolderAndSelectItems, ShellExecuteExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::PCWSTR;
@@ -181,4 +182,82 @@ pub fn copy_text_to_clipboard(hwnd: Option<HWND>, text: &str) -> Result<(), Stri
 
     // Clipboard now owns `hmem`; do not free it.
     Ok(())
+}
+
+/// Validates that a path is safe to send to the Recycle Bin (never drive roots or OS roots).
+pub fn is_safe_recycle_path(raw_path: &str) -> bool {
+    let trimmed = raw_path.trim().trim_matches('"');
+    if trimmed.is_empty() || trimmed.to_ascii_lowercase().starts_with("shell:") {
+        return false;
+    }
+    let norm = trimmed.replace('/', "\\");
+    let stripped = norm.trim_end_matches('\\');
+    if stripped.len() <= 2 && stripped.ends_with(':') {
+        return false; // Drive root like C:\
+    }
+    let lower = stripped.to_ascii_lowercase();
+    let blocked_exact = [
+        "c:\\windows",
+        "c:\\program files",
+        "c:\\program files (x86)",
+        "c:\\programdata",
+        "c:\\users",
+    ];
+    if blocked_exact.contains(&lower.as_str()) {
+        return false;
+    }
+    true
+}
+
+/// Safely moves a file or shortcut to the Windows Recycle Bin (`FOF_ALLOWUNDO`).
+pub fn move_to_recycle_bin(path: &str) -> Result<(), String> {
+    if !is_safe_recycle_path(path) {
+        return Err("Refusing to delete protected or empty path.".to_string());
+    }
+    let norm = path.trim().trim_matches('"').replace('/', "\\");
+    if !std::path::Path::new(&norm).exists() {
+        return Err("File no longer exists.".to_string());
+    }
+
+    // SHFileOperationW requires a double-NUL-terminated UTF-16 string.
+    let mut wide: Vec<u16> = norm.encode_utf16().collect();
+    wide.push(0);
+    wide.push(0);
+
+    let mut op = SHFILEOPSTRUCTW {
+        hwnd: HWND::default(),
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR::from_raw(wide.as_ptr()),
+        pTo: PCWSTR::null(),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI).0 as u16,
+        fAnyOperationsAborted: false.into(),
+        hNameMappings: std::ptr::null_mut(),
+        lpszProgressTitle: PCWSTR::null(),
+    };
+
+    let res = unsafe { SHFileOperationW(&mut op) };
+    if res != 0 {
+        return Err(format!("Recycle Bin operation failed (code {res})."));
+    }
+    if op.fAnyOperationsAborted.as_bool() {
+        return Err("Delete aborted.".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recycle_path_safety_guard() {
+        assert!(!is_safe_recycle_path(""));
+        assert!(!is_safe_recycle_path("C:\\"));
+        assert!(!is_safe_recycle_path("C:\\Windows"));
+        assert!(!is_safe_recycle_path("C:\\Program Files"));
+        assert!(!is_safe_recycle_path("C:\\Users"));
+        assert!(!is_safe_recycle_path("shell:AppsFolder\\Foo!App"));
+        assert!(is_safe_recycle_path("C:\\Users\\milos-dev\\Downloads\\old_notes.txt"));
+        assert!(is_safe_recycle_path("C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Broken.lnk"));
+    }
 }

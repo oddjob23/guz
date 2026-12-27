@@ -282,6 +282,19 @@ fn to_result_item(entry: &AppEntry, score: i32) -> ResultItem {
         });
     }
 
+    let remove_label = if entry.kind == AppKind::BrokenShortcut {
+        "Delete Broken Shortcut"
+    } else {
+        "Uninstall App"
+    };
+    actions.push(ActionItem {
+        label: remove_label,
+        shortcut: "Hold ↵",
+        kind: ActionKind::Remove,
+        badge: Some("Hold".to_string()),
+        icon: BuiltinIcon::Warning,
+    });
+
     ResultItem {
         id: entry.id.clone(),
         plugin_id: "apps",

@@ -260,6 +260,13 @@ impl LauncherPlugin for FilesPlugin {
                         badge: None,
                         icon: BuiltinIcon::Clipboard,
                     },
+                    ActionItem {
+                        label: "Move to Recycle Bin",
+                        shortcut: "Hold ↵",
+                        kind: ActionKind::Remove,
+                        badge: Some("Hold".to_string()),
+                        icon: BuiltinIcon::Warning,
+                    },
                 ],
             });
         }
@@ -272,6 +279,19 @@ impl LauncherPlugin for FilesPlugin {
         match action {
             ActionKind::Reveal => ExecOutcome::RevealPath(path.to_string()),
             ActionKind::CopyPath => ExecOutcome::CopyToClipboard(path.to_string()),
+            ActionKind::Remove => match crate::launch::move_to_recycle_bin(path) {
+                Ok(()) => {
+                    if let Ok(mut guard) = self.index.write() {
+                        guard.entries.retain(|e| e.path != path);
+                    }
+                    ExecOutcome::KeepOpen {
+                        toast: Some("Moved to Recycle Bin".to_string()),
+                    }
+                }
+                Err(e) => ExecOutcome::KeepOpen {
+                    toast: Some(format!("Delete failed: {e}")),
+                },
+            },
             _ => {
                 let parent = Path::new(path)
                     .parent()
