@@ -260,13 +260,14 @@ impl HostState {
 
     #[inline]
     fn push_query_changed(&self) {
-        let (text, caret_utf16) = {
+        let (text, caret_byte, anchor_byte) = {
             let input = self.input.borrow();
-            (input.text().to_owned(), input.caret_utf16())
+            (input.text().to_owned(), input.caret_bytes(), input.anchor_bytes())
         };
         self.push(PendingEvent::Command(WindowCommand::QueryChanged(
             text,
-            caret_utf16,
+            caret_byte,
+            anchor_byte,
         )));
     }
 }
@@ -760,12 +761,16 @@ unsafe extern "system" fn wndproc(
 }
 
 fn handle_key(hwnd: HWND, state: &HostState, vk: u16, ctrl: bool, shift: bool, alt: bool) -> bool {
+    const VK_A: u16 = b'A' as u16;
     const VK_1: u16 = b'1' as u16;
     const VK_6: u16 = b'6' as u16;
     const VK_C: u16 = b'C' as u16;
     const VK_O: u16 = b'O' as u16;
     const VK_P: u16 = b'P' as u16;
     const VK_V: u16 = b'V' as u16;
+    const VK_X: u16 = b'X' as u16;
+    const VK_Y: u16 = b'Y' as u16;
+    const VK_Z: u16 = b'Z' as u16;
 
     if ctrl && shift {
         match vk {
@@ -781,9 +786,31 @@ fn handle_key(hwnd: HWND, state: &HostState, vk: u16, ctrl: bool, shift: bool, a
                 state.push(PendingEvent::Command(WindowCommand::TogglePerfHud));
                 return true;
             }
+            VK_Z => {
+                if state.input.borrow_mut().redo() {
+                    state.push_query_changed();
+                }
+                return true;
+            }
             x if x == VK_TAB.0 => {
                 state.push(PendingEvent::Command(WindowCommand::CycleCategory(-1)));
                 return true;
+            }
+            x if x == VK_LEFT.0 => {
+                if !state.prefer_horizontal_adjust.get() && !state.input.borrow().is_empty() {
+                    if state.input.borrow_mut().move_word_left(true) {
+                        state.push_query_changed();
+                    }
+                    return true;
+                }
+            }
+            x if x == VK_RIGHT.0 => {
+                if !state.prefer_horizontal_adjust.get() && !state.input.borrow().is_empty() {
+                    if state.input.borrow_mut().move_word_right(true) {
+                        state.push_query_changed();
+                    }
+                    return true;
+                }
             }
             _ => {}
         }
@@ -791,6 +818,38 @@ fn handle_key(hwnd: HWND, state: &HostState, vk: u16, ctrl: bool, shift: bool, a
 
     if ctrl && !alt {
         match vk {
+            VK_A => {
+                if state.input.borrow_mut().select_all() {
+                    state.push_query_changed();
+                }
+                return true;
+            }
+            VK_C => {
+                if state.input.borrow().has_selection() {
+                    let _ = state.input.borrow().copy_selection_to_clipboard(hwnd);
+                    return true;
+                }
+                state.push(PendingEvent::Command(WindowCommand::ExecuteCopyPath));
+                return true;
+            }
+            VK_X => {
+                if state.input.borrow_mut().cut_selection_to_clipboard(hwnd) {
+                    state.push_query_changed();
+                }
+                return true;
+            }
+            VK_Z => {
+                if state.input.borrow_mut().undo() {
+                    state.push_query_changed();
+                }
+                return true;
+            }
+            VK_Y => {
+                if state.input.borrow_mut().redo() {
+                    state.push_query_changed();
+                }
+                return true;
+            }
             VK_O => {
                 state.push(PendingEvent::Command(WindowCommand::ExecuteReveal));
                 return true;
@@ -803,6 +862,12 @@ fn handle_key(hwnd: HWND, state: &HostState, vk: u16, ctrl: bool, shift: bool, a
             }
             x if x == VK_BACK.0 => {
                 if state.input.borrow_mut().delete_word_back() {
+                    state.push_query_changed();
+                }
+                return true;
+            }
+            x if x == VK_DELETE.0 => {
+                if state.input.borrow_mut().delete_word_forward() {
                     state.push_query_changed();
                 }
                 return true;
@@ -821,11 +886,23 @@ fn handle_key(hwnd: HWND, state: &HostState, vk: u16, ctrl: bool, shift: bool, a
                 return true;
             }
             x if x == VK_LEFT.0 => {
-                state.push(PendingEvent::Command(WindowCommand::AdjustHorizontal(-1)));
+                if !state.prefer_horizontal_adjust.get() && !state.input.borrow().is_empty() {
+                    if state.input.borrow_mut().move_word_left(shift) {
+                        state.push_query_changed();
+                    }
+                } else {
+                    state.push(PendingEvent::Command(WindowCommand::AdjustHorizontal(-1)));
+                }
                 return true;
             }
             x if x == VK_RIGHT.0 => {
-                state.push(PendingEvent::Command(WindowCommand::AdjustHorizontal(1)));
+                if !state.prefer_horizontal_adjust.get() && !state.input.borrow().is_empty() {
+                    if state.input.borrow_mut().move_word_right(shift) {
+                        state.push_query_changed();
+                    }
+                } else {
+                    state.push(PendingEvent::Command(WindowCommand::AdjustHorizontal(1)));
+                }
                 return true;
             }
             _ => {}
@@ -888,33 +965,37 @@ fn handle_key(hwnd: HWND, state: &HostState, vk: u16, ctrl: bool, shift: bool, a
             true
         }
         x if x == VK_HOME.0 => {
-            if state.input.borrow_mut().move_home() {
+            if state.input.borrow_mut().move_home(shift) {
                 state.push_query_changed();
             }
             true
         }
         x if x == VK_END.0 => {
-            if state.input.borrow_mut().move_end() {
+            if state.input.borrow_mut().move_end(shift) {
                 state.push_query_changed();
             }
             true
         }
         x if x == VK_LEFT.0 => {
-            let prefer_adjust = state.prefer_horizontal_adjust.get()
-                || state.input.borrow().is_empty();
+            let prefer_adjust = !shift
+                && (state.prefer_horizontal_adjust.get() || state.input.borrow().is_empty());
             if prefer_adjust {
                 state.push(PendingEvent::Command(WindowCommand::AdjustHorizontal(-1)));
-            } else if state.input.borrow_mut().move_left() {
+            } else if !state.input.borrow().is_empty()
+                && state.input.borrow_mut().move_left(shift)
+            {
                 state.push_query_changed();
             }
             true
         }
         x if x == VK_RIGHT.0 => {
-            let prefer_adjust = state.prefer_horizontal_adjust.get()
-                || state.input.borrow().is_empty();
+            let prefer_adjust = !shift
+                && (state.prefer_horizontal_adjust.get() || state.input.borrow().is_empty());
             if prefer_adjust {
                 state.push(PendingEvent::Command(WindowCommand::AdjustHorizontal(1)));
-            } else if state.input.borrow_mut().move_right() {
+            } else if !state.input.borrow().is_empty()
+                && state.input.borrow_mut().move_right(shift)
+            {
                 state.push_query_changed();
             }
             true

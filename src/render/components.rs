@@ -276,6 +276,44 @@ pub fn draw_search_bar(
         bottom: SEARCH_BAR_H - 6.0,
     };
 
+    let max_text_w = (text_rect.right - text_rect.left).max(0.0);
+    let caret_byte = clamp_char_boundary(&state.query, state.caret);
+    let anchor_byte = clamp_char_boundary(&state.query, state.selection_anchor);
+    let has_selection = !state.query.is_empty() && anchor_byte != caret_byte;
+
+    if has_selection {
+        let (sel_start, sel_end) = if anchor_byte < caret_byte {
+            (anchor_byte, caret_byte)
+        } else {
+            (caret_byte, anchor_byte)
+        };
+        let x0 = text_rect.left
+            + formats
+                .measure_text_width(&state.query[..sel_start], &formats.query)
+                .min(max_text_w);
+        let x1 = text_rect.left
+            + formats
+                .measure_text_width(&state.query[..sel_end], &formats.query)
+                .min(max_text_w);
+        let sel_rect = D2D_RECT_F {
+            left: (x0 - 1.5).max(text_rect.left - 1.5),
+            top: SEARCH_BAR_H * 0.5 - 13.5,
+            right: (x1 + 1.5).min(text_rect.right + 1.5),
+            bottom: SEARCH_BAR_H * 0.5 + 13.5,
+        };
+        let sel_alpha = if tokens.is_dark { 0.34 } else { 0.24 };
+        let sel_rr = D2D1_ROUNDED_RECT {
+            rect: sel_rect,
+            radiusX: 4.0,
+            radiusY: 4.0,
+        };
+        let sel_c = to_d2d_color(with_alpha(tokens.accent, sel_alpha));
+        unsafe {
+            brush.SetColor(&sel_c);
+            rt.FillRoundedRectangle(&sel_rr, brush);
+        }
+    }
+
     if state.query.is_empty() {
         let placeholder = match state.mode {
             UiMode::MonitorControl => "Monitor & window layout commands...",
@@ -303,21 +341,22 @@ pub fn draw_search_bar(
     }
 
     // Crisp solid accent caret aligned to the exact UTF-8 caret byte offset.
-    let byte_idx = clamp_char_boundary(&state.query, state.caret);
-    let caret_x = text_rect.left
-        + formats
-            .measure_text_width(&state.query[..byte_idx], &formats.query)
-            .min((text_rect.right - text_rect.left).max(0.0));
-    let caret_rect = D2D_RECT_F {
-        left: caret_x,
-        top: SEARCH_BAR_H * 0.5 - 12.0,
-        right: caret_x + 2.0,
-        bottom: SEARCH_BAR_H * 0.5 + 12.0,
-    };
-    let caret_c = to_d2d_color(tokens.accent);
-    unsafe {
-        brush.SetColor(&caret_c);
-        rt.FillRectangle(&caret_rect, brush);
+    if !has_selection {
+        let caret_x = text_rect.left
+            + formats
+                .measure_text_width(&state.query[..caret_byte], &formats.query)
+                .min(max_text_w);
+        let caret_rect = D2D_RECT_F {
+            left: caret_x,
+            top: SEARCH_BAR_H * 0.5 - 12.0,
+            right: caret_x + 2.0,
+            bottom: SEARCH_BAR_H * 0.5 + 12.0,
+        };
+        let caret_c = to_d2d_color(tokens.accent);
+        unsafe {
+            brush.SetColor(&caret_c);
+            rt.FillRectangle(&caret_rect, brush);
+        }
     }
 
     if show_divider {

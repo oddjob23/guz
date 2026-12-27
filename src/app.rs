@@ -422,6 +422,7 @@ impl LumaApp {
                 clear_hwnd_input(self.hwnd);
                 self.state.query.clear();
                 self.state.caret = 0;
+                self.state.selection_anchor = 0;
                 self.state.mode = UiMode::Compact;
                 self.begin_hide();
             }
@@ -460,6 +461,7 @@ impl LumaApp {
                         clear_hwnd_input(self.hwnd);
                         self.state.query.clear();
                         self.state.caret = 0;
+                        self.state.selection_anchor = 0;
                         self.state.mode = UiMode::Compact;
                         self.begin_hide();
                     }
@@ -560,13 +562,19 @@ impl WindowCallbacks for LumaApp {
                     self.begin_hide();
                 }
             }
-            WindowCommand::QueryChanged(text, caret) => {
+            WindowCommand::QueryChanged(text, caret, anchor) => {
+                let text_changed = self.state.query != text;
                 self.state.query = text;
                 self.state.caret = caret;
-                if self.state.mode == UiMode::ActionDrawer {
-                    self.state.mode = UiMode::Search;
+                self.state.selection_anchor = anchor;
+                if text_changed {
+                    if self.state.mode == UiMode::ActionDrawer {
+                        self.state.mode = UiMode::Search;
+                    }
+                    self.recompute_results();
+                } else {
+                    self.force_dirty = true;
                 }
-                self.recompute_results();
             }
             WindowCommand::MoveSelection(delta) => {
                 if self.state.mode == UiMode::ActionDrawer {
@@ -966,6 +974,7 @@ pub fn run_perf_smoke(out_path: &str) {
     set_hwnd_input(host.hwnd(), "br");
     app.state.query = "br".to_string();
     app.state.caret = 2;
+    app.state.selection_anchor = 2;
     app.state.mode = UiMode::Search;
     app.state.results = buf.clone();
     app.state.total_matches = 120;
