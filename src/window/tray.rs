@@ -22,11 +22,13 @@ const CMD_OPEN: usize = 1001;
 const CMD_PERF_HUD: usize = 1002;
 const CMD_RELOAD: usize = 1003;
 const CMD_QUIT: usize = 1004;
+const CMD_TOGGLE_PAUSE: usize = 1005;
 
 /// Command selected from the tray context menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
     Open,
+    TogglePause,
     TogglePerfHud,
     ReloadConfig,
     Quit,
@@ -109,10 +111,16 @@ impl TrayIcon {
     }
 
     /// Displays the tray context menu at the cursor position and returns the chosen action.
-    pub fn show_context_menu(&self) -> Option<TrayAction> {
+    pub fn show_context_menu(&self, manual_paused: bool) -> Option<TrayAction> {
         let menu = unsafe { CreatePopupMenu().ok()? };
         unsafe {
             let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN, w!("Open Luma"));
+            let pause_label = if manual_paused {
+                w!("Resume Hotkey (Game Mode ON)")
+            } else {
+                w!("Pause Hotkey (Game Mode)")
+            };
+            let _ = AppendMenuW(menu, MF_STRING, CMD_TOGGLE_PAUSE, pause_label);
             let _ = AppendMenuW(
                 menu,
                 MF_STRING,
@@ -140,6 +148,7 @@ impl TrayIcon {
 
         match selected {
             CMD_OPEN => Some(TrayAction::Open),
+            CMD_TOGGLE_PAUSE => Some(TrayAction::TogglePause),
             CMD_PERF_HUD => Some(TrayAction::TogglePerfHud),
             CMD_RELOAD => Some(TrayAction::ReloadConfig),
             CMD_QUIT => Some(TrayAction::Quit),

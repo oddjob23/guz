@@ -23,6 +23,7 @@ pub enum HotkeyRegistration {
 pub struct HotkeyManager {
     hwnd: HWND,
     registered: bool,
+    configured: bool,
     modifiers: u32,
     vk: u32,
     label: String,
@@ -33,6 +34,7 @@ impl HotkeyManager {
         Self {
             hwnd,
             registered: false,
+            configured: false,
             modifiers: MOD_ALT.0 | MOD_NOREPEAT.0,
             vk: VK_SPACE.0 as u32,
             label: "Alt + Space".to_string(),
@@ -48,6 +50,7 @@ impl HotkeyManager {
         if unsafe { RegisterHotKey(Some(self.hwnd), HOTKEY_ID, HOT_KEY_MODIFIERS(mods), vk).is_ok() }
         {
             self.registered = true;
+            self.configured = true;
             self.modifiers = mods;
             self.vk = vk;
             self.label = label;
@@ -64,6 +67,7 @@ impl HotkeyManager {
             }
         {
             self.registered = true;
+            self.configured = true;
             self.modifiers = fb_mods;
             self.vk = fb_vk;
             self.label = "Ctrl + Space".to_string();
@@ -72,6 +76,27 @@ impl HotkeyManager {
 
         self.label = label;
         HotkeyRegistration::Failed(primary_err)
+    }
+
+    /// Re-registers the previously configured hotkey after dynamic pause/unregister.
+    pub fn reregister(&mut self) -> bool {
+        if self.registered {
+            return true;
+        }
+        if !self.configured {
+            return false;
+        }
+        let ok = unsafe {
+            RegisterHotKey(
+                Some(self.hwnd),
+                HOTKEY_ID,
+                HOT_KEY_MODIFIERS(self.modifiers),
+                self.vk,
+            )
+            .is_ok()
+        };
+        self.registered = ok;
+        ok
     }
 
     /// Parses a human-readable spec like `"Alt+Space"` or `"Ctrl+Shift+K"` and registers it.

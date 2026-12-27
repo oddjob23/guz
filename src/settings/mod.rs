@@ -72,6 +72,8 @@ pub struct AppConfig {
     pub use_acrylic: bool,
     pub theme: ThemeMode,
     pub max_results: usize,
+    pub pause_in_fullscreen: bool,
+    pub disabled_apps: Vec<String>,
     pub custom_exe_dirs: Vec<String>,
     pub file_search_roots: Vec<String>,
     pub scan_path_bins: bool,
@@ -85,6 +87,8 @@ impl Default for AppConfig {
             use_acrylic: false,
             theme: ThemeMode::System,
             max_results: 8,
+            pause_in_fullscreen: true,
+            disabled_apps: Vec::new(),
             custom_exe_dirs: Vec::new(),
             file_search_roots: default_file_search_roots(),
             scan_path_bins: false,
@@ -392,6 +396,8 @@ mod tests {
         assert_eq!(cfg.theme, ThemeMode::System);
         assert_eq!(cfg.max_results, 8);
         assert!(!cfg.scan_path_bins);
+        assert!(cfg.pause_in_fullscreen);
+        assert!(cfg.disabled_apps.is_empty());
         assert!(cfg.enabled_plugins.calc);
         assert!(cfg.enabled_plugins.monitor);
     }
@@ -400,10 +406,14 @@ mod tests {
     fn config_round_trips_toml() {
         let mut cfg = AppConfig::default();
         cfg.theme = ThemeMode::Dark;
+        cfg.pause_in_fullscreen = false;
+        cfg.disabled_apps = vec!["League of Legends.exe".to_string(), "cs2.exe".to_string()];
         cfg.enabled_plugins.files = false;
         let encoded = toml::to_string_pretty(&cfg).unwrap();
         let decoded: AppConfig = toml::from_str(&encoded).unwrap();
         assert_eq!(decoded.theme, ThemeMode::Dark);
+        assert!(!decoded.pause_in_fullscreen);
+        assert_eq!(decoded.disabled_apps, cfg.disabled_apps);
         assert!(!decoded.enabled_plugins.files);
         assert!(decoded.enabled_plugins.monitor);
     }

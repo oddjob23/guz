@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 
 use crate::core::{
-    ActionKind, Category, ExecOutcome, IconRef, QueryCtx, UiMode, UiState,
+    ActionKind, Category, ExecOutcome, IconRef, PluginToggle, QueryCtx, UiMode, UiState,
     WM_APP_ICON_READY, WM_APP_INDEX_READY, WM_APP_MONITOR_STATE, WM_APP_PLUGIN_INVALIDATE,
     WindowCommand,
 };
@@ -25,11 +25,13 @@ use crate::render::{HitLayout, Renderer};
 use crate::settings::{AppConfig, MonitorProfileConfig, ThemeMode, load_config, load_monitor_profiles, save_config};
 use crate::window::{
     DEFAULT_WIDTH_DP, HotkeyRegistration, WM_APP_CARET_BLINK, WM_APP_ENTER_UP,
-    WM_APP_OPEN_SETTINGS, WM_APP_SELECT_CATEGORY, WM_APP_SHIFT_TAB, WindowCallbacks, WindowHost, active_monitor_geometry,
-    acquire_single_instance, clear_hwnd_input, dpi_scale_for_hwnd, enable_per_monitor_dpi_v2,
-    hide_hwnd, is_hwnd_visible, resize_hwnd_px, select_all_hwnd_input, set_caret_blink_timer,
-    set_hwnd_input, set_perf_hud_timer, set_prefer_horizontal_adjust_hwnd,
-    set_suppress_focus_hide_hwnd, show_hwnd_at_cursor, system_is_dark, wake_message_loop_hwnd,
+    WM_APP_HOTKEY_GUARD_CHANGED, WM_APP_OPEN_SETTINGS, WM_APP_SELECT_CATEGORY, WM_APP_SHIFT_TAB,
+    WindowCallbacks, WindowHost, acquire_single_instance, active_monitor_geometry,
+    clear_hwnd_input, dpi_scale_for_hwnd, enable_per_monitor_dpi_v2, hide_hwnd,
+    is_hotkey_manual_paused_hwnd, is_hwnd_visible, resize_hwnd_px, select_all_hwnd_input,
+    set_caret_blink_timer, set_hotkey_guard_config_hwnd, set_hwnd_input, set_perf_hud_timer,
+    set_prefer_horizontal_adjust_hwnd, set_suppress_focus_hide_hwnd, show_hwnd_at_cursor,
+    system_is_dark, toggle_hotkey_manual_pause_hwnd, wake_message_loop_hwnd,
 };
 
 const MAX_VISIBLE_ROWS: usize = 6;
@@ -103,7 +105,7 @@ impl LumaApp {
             plugins.on_clipboard_changed(hwnd);
         }
 
-        let hotkey_label = match host.hotkey_mut().register_spec(&config.hotkey) {
+        let hotkey_label = match host.register_hotkey_spec(&config.hotkey) {
             HotkeyRegistration::Primary => config.hotkey.clone(),
             HotkeyRegistration::Fallback(label) => {
                 if let Some(tray) = host.tray() {
@@ -125,11 +127,15 @@ impl LumaApp {
             }
         };
 
+        if !probe_only_monitor {
+            set_hotkey_guard_config_hwnd(hwnd, config.pause_in_fullscreen, &config.disabled_apps);
+        }
+
         let mut state = UiState::default();
         state.is_dark = is_dark;
         state.use_acrylic = config.use_acrylic;
         state.show_perf_hud = start_with_perf_hud;
-        state.plugin_toggles = plugins.toggles();
+        state.plugin_toggles = build_settings_toggles_from(&plugins, &config, hwnd);
         state.hotkey_label = hotkey_label;
         state.monitor_status = plugins.monitor_snapshot();
 
@@ -201,7 +207,7 @@ impl LumaApp {
         self.renderer.anim.set_target_height(mode.target_height_dp());
         self.renderer.anim.trigger_preview_fade();
         if matches!(mode, UiMode::Settings) {
-            self.state.plugin_toggles = self.plugins.toggles();
+            self.state.plugin_toggles = self.build_settings_toggles();
         }
         self.force_dirty = true;
     }
@@ -356,7 +362,7 @@ impl LumaApp {
 
         match next_mode {
             UiMode::Settings => {
-                self.state.plugin_toggles = self.plugins.toggles();
+                self.state.plugin_toggles = self.build_settings_toggles();
                 self.state.total_matches = self.state.plugin_toggles.len();
             }
             UiMode::MonitorControl => {
@@ -527,10 +533,32 @@ impl LumaApp {
             if let Some(toggle) = self.state.plugin_toggles.get(self.state.selected_index) {
                 let id = toggle.id;
                 let new_val = !toggle.enabled;
-                self.plugins.set_enabled(id, new_val);
-                self.config.enabled_plugins = self.plugins.enabled_plugins().clone();
-                let _ = save_config(&self.config);
-                self.state.plugin_toggles = self.plugins.toggles();
+                if id == "setting:pause-fullscreen" {
+                    self.config.pause_in_fullscreen = new_val;
+                    let _ = save_config(&self.config);
+                    set_hotkey_guard_config_hwnd(
+                        self.hwnd,
+                        self.config.pause_in_fullscreen,
+                        &self.config.disabled_apps,
+                    );
+                    self.set_toast(if new_val {
+                        "Auto-pause in fullscreen/games enabled"
+                    } else {
+                        "Auto-pause in fullscreen/games disabled"
+                    });
+                } else if id == "setting:manual-pause" {
+                    let paused = toggle_hotkey_manual_pause_hwnd(self.hwnd);
+                    self.set_toast(if paused {
+                        "Game Mode ON — hotkey paused"
+                    } else {
+                        "Game Mode OFF — hotkey resumed"
+                    });
+                } else {
+                    self.plugins.set_enabled(id, new_val);
+                    self.config.enabled_plugins = self.plugins.enabled_plugins().clone();
+                    let _ = save_config(&self.config);
+                }
+                self.state.plugin_toggles = self.build_settings_toggles();
                 self.force_dirty = true;
             }
             return;
@@ -674,6 +702,10 @@ impl LumaApp {
         }
     }
 
+    fn build_settings_toggles(&self) -> Vec<PluginToggle> {
+        build_settings_toggles_from(&self.plugins, &self.config, self.hwnd)
+    }
+
     fn reload_config(&mut self) {
         self.config = load_config();
         self.monitor_profiles = load_monitor_profiles();
@@ -681,7 +713,12 @@ impl LumaApp {
         self.state.is_dark = is_dark;
         self.state.use_acrylic = self.config.use_acrylic;
         self.plugins.sync_enabled(self.config.enabled_plugins.clone());
-        self.state.plugin_toggles = self.plugins.toggles();
+        set_hotkey_guard_config_hwnd(
+            self.hwnd,
+            self.config.pause_in_fullscreen,
+            &self.config.disabled_apps,
+        );
+        self.state.plugin_toggles = self.build_settings_toggles();
         self.indexer.update_config(indexer_config_from(&self.config));
         self.set_toast("Config reloaded");
     }
@@ -1145,6 +1182,10 @@ impl WindowCallbacks for LumaApp {
             WM_APP_OPEN_SETTINGS => {
                 self.set_mode(UiMode::Settings);
             }
+            WM_APP_HOTKEY_GUARD_CHANGED => {
+                self.state.plugin_toggles = self.build_settings_toggles();
+                self.force_dirty = true;
+            }
             WM_APP_ENTER_UP => {
                 if let Some(hold) = self.hold_delete
                     && !hold.via_mouse
@@ -1286,6 +1327,27 @@ pub(crate) fn resolve_mode_for_query(
         active_category
     };
     (UiMode::Search, next_cat)
+}
+
+fn build_settings_toggles_from(
+    plugins: &PluginManager,
+    config: &AppConfig,
+    hwnd: HWND,
+) -> Vec<PluginToggle> {
+    let mut toggles = plugins.toggles();
+    toggles.push(PluginToggle {
+        id: "setting:pause-fullscreen",
+        name: "Pause in Fullscreen / Games",
+        description: "Auto-disable Alt+Space in games & fullscreen apps (config.toml disabled_apps)",
+        enabled: config.pause_in_fullscreen,
+    });
+    toggles.push(PluginToggle {
+        id: "setting:manual-pause",
+        name: "Game Mode (Pause Hotkey)",
+        description: "Manually pause global hotkey (also in tray menu)",
+        enabled: is_hotkey_manual_paused_hwnd(hwnd),
+    });
+    toggles
 }
 
 fn resolve_is_dark(cfg: &AppConfig) -> bool {

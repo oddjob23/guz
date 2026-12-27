@@ -1,6 +1,7 @@
 //! Win32 captionless overlay window, DWM backdrop, hotkey, tray, IME, and zero-CPU event loop.
 
 pub mod backdrop;
+pub mod focus_guard;
 pub mod hotkey;
 pub mod ime;
 pub mod theme;
@@ -10,6 +11,7 @@ pub use backdrop::{
     MonitorInfo, active_monitor_geometry, apply_backdrop, dpi_scale_for_hwnd,
     enable_per_monitor_dpi_v2, monitor_geometry_for_hwnd,
 };
+pub use focus_guard::should_suppress_hotkey;
 pub use hotkey::{DEFAULT_HOTKEY_SPEC, HOTKEY_ID, HotkeyManager, HotkeyRegistration, parse_hotkey};
 pub use ime::{TextInputState, read_clipboard_text};
 pub use theme::{current_theme_tokens, is_immersive_color_set_change, system_is_dark, tokens_for_dark};
@@ -17,6 +19,7 @@ pub use tray::{TrayAction, TrayIcon, WM_APP_TRAY_ICON};
 
 use crate::core::{UiMode, WindowCommand, WM_APP_TOGGLE_OVERLAY};
 use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicIsize, Ordering};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT,
     RECT, WPARAM,
@@ -27,25 +30,25 @@ use windows::Win32::System::DataExchange::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, SetFocus, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME,
     VK_LEFT, VK_MENU, VK_NEXT, VK_OEM_COMMA, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB,
     VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW,
-    GWLP_USERDATA, GetCaretBlinkTime, GetMessageW, GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW,
-    IsWindow,
-    IsWindowVisible, KillTimer, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TranslateMessage, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLIPBOARDUPDATE, WM_CLOSE,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_HOTKEY, WM_IME_COMPOSITION,
-    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL,
-    WM_MOUSEMOVE,
-    WM_NCCALCSIZE,
-    WM_PAINT, WM_QUIT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN,
-    WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    EVENT_SYSTEM_FOREGROUND, FindWindowW, GWLP_USERDATA, GetCaretBlinkTime, GetMessageW,
+    GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW, IsWindow, IsWindowVisible, KillTimer, LoadCursorW,
+    MSG, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, SW_HIDE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WA_INACTIVE,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE, WM_APP, WM_CHAR,
+    WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_HOTKEY, WM_IME_COMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEWHEEL, WM_MOUSEMOVE, WM_NCCALCSIZE, WM_PAINT, WM_QUIT, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -70,6 +73,34 @@ pub const WM_APP_OPEN_SETTINGS: u32 = 0x8014;
 pub const WM_APP_ENTER_UP: u32 = 0x8015;
 /// Emitted through `on_app_message` on `Shift+Tab` (backward focus cycle in MonitorControl).
 pub const WM_APP_SHIFT_TAB: u32 = 0x8016;
+/// Posted by `EVENT_SYSTEM_FOREGROUND` hook when another app becomes foreground.
+pub const WM_APP_FOREGROUND_CHANGED: u32 = 0x8017;
+/// Emitted through `on_app_message` when hotkey guard / Game Mode pause state changes.
+pub const WM_APP_HOTKEY_GUARD_CHANGED: u32 = 0x8018;
+
+static FOREGROUND_NOTIFY_HWND: AtomicIsize = AtomicIsize::new(0);
+
+unsafe extern "system" fn win_event_proc(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    _hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _id_event_thread: u32,
+    _time: u32,
+) {
+    let raw = FOREGROUND_NOTIFY_HWND.load(Ordering::Acquire);
+    if raw != 0 {
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(raw as *mut std::ffi::c_void)),
+                WM_APP_FOREGROUND_CHANGED,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
 
 /// Acquires the single-instance mutex (`Local\LumaLauncherSingleInstance`).
 /// If another instance is already running, posts `WM_APP_TOGGLE_OVERLAY` to it and returns `None`.
@@ -237,6 +268,41 @@ pub fn select_all_hwnd_input(hwnd: HWND) {
     }
 }
 
+/// Updates hotkey fullscreen/per-app exclusion rules and re-evaluates immediately.
+pub fn set_hotkey_guard_config_hwnd(hwnd: HWND, pause_in_fullscreen: bool, disabled_apps: &[String]) {
+    if let Some(state) = unsafe { host_state(hwnd) } {
+        state.pause_in_fullscreen.set(pause_in_fullscreen);
+        let mut list = state.disabled_apps.borrow_mut();
+        list.clear();
+        list.extend(disabled_apps.iter().cloned());
+        drop(list);
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_APP_FOREGROUND_CHANGED, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// Flips manual Game Mode pause state and returns the new paused value.
+pub fn toggle_hotkey_manual_pause_hwnd(hwnd: HWND) -> bool {
+    if let Some(state) = unsafe { host_state(hwnd) } {
+        let next = !state.manual_paused.get();
+        state.manual_paused.set(next);
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_APP_FOREGROUND_CHANGED, WPARAM(0), LPARAM(0));
+        }
+        return next;
+    }
+    false
+}
+
+/// Reads whether manual Game Mode pause is currently active.
+#[inline]
+pub fn is_hotkey_manual_paused_hwnd(hwnd: HWND) -> bool {
+    unsafe { host_state(hwnd) }
+        .map(|s| s.manual_paused.get())
+        .unwrap_or(false)
+}
+
 /// Application callback interface driven by `WindowHost::run_event_loop`.
 pub trait WindowCallbacks {
     fn hwnd(&self) -> HWND;
@@ -261,6 +327,8 @@ enum PendingEvent {
     AppMessage(u32, WPARAM, LPARAM),
     Resize(u32, u32, f32),
     OpenTrayMenu,
+    HotkeyTriggered,
+    ForegroundChanged,
 }
 
 struct HostState {
@@ -269,22 +337,32 @@ struct HostState {
     use_acrylic: Cell<bool>,
     suppress_focus_hide: Cell<bool>,
     prefer_horizontal_adjust: Cell<bool>,
+    pause_in_fullscreen: Cell<bool>,
+    manual_paused: Cell<bool>,
+    auto_paused: Cell<bool>,
     wake_anim: Cell<bool>,
     quit_requested: Cell<bool>,
+    hotkey: RefCell<HotkeyManager>,
+    disabled_apps: RefCell<Vec<String>>,
     input: RefCell<TextInputState>,
     pending: RefCell<Vec<PendingEvent>>,
 }
 
 impl HostState {
-    fn new(dpi_scale: f32, is_dark: bool, use_acrylic: bool) -> Self {
+    fn new(hwnd: HWND, dpi_scale: f32, is_dark: bool, use_acrylic: bool) -> Self {
         Self {
             dpi_scale: Cell::new(dpi_scale),
             is_dark: Cell::new(is_dark),
             use_acrylic: Cell::new(use_acrylic),
             suppress_focus_hide: Cell::new(false),
             prefer_horizontal_adjust: Cell::new(false),
+            pause_in_fullscreen: Cell::new(true),
+            manual_paused: Cell::new(false),
+            auto_paused: Cell::new(false),
             wake_anim: Cell::new(false),
             quit_requested: Cell::new(false),
+            hotkey: RefCell::new(HotkeyManager::new(hwnd)),
+            disabled_apps: RefCell::new(Vec::new()),
             input: RefCell::new(TextInputState::new()),
             pending: RefCell::new(Vec::with_capacity(32)),
         }
@@ -294,11 +372,19 @@ impl HostState {
     fn push(&self, ev: PendingEvent) {
         self.wake_anim.set(true);
         let mut q = self.pending.borrow_mut();
-        if let PendingEvent::MouseMove(..) = ev {
-            if let Some(last @ PendingEvent::MouseMove(..)) = q.last_mut() {
-                *last = ev;
-                return;
+        match ev {
+            PendingEvent::MouseMove(..) => {
+                if let Some(last @ PendingEvent::MouseMove(..)) = q.last_mut() {
+                    *last = ev;
+                    return;
+                }
             }
+            PendingEvent::ForegroundChanged => {
+                if matches!(q.last(), Some(PendingEvent::ForegroundChanged)) {
+                    return;
+                }
+            }
+            _ => {}
         }
         q.push(ev);
     }
@@ -317,11 +403,11 @@ impl HostState {
     }
 }
 
-/// Owns the Win32 overlay `HWND`, global hotkey, tray icon, and clipboard registration.
+/// Owns the Win32 overlay `HWND`, global hotkey, foreground hook, tray icon, and clipboard registration.
 pub struct WindowHost {
     hwnd: HWND,
     state_ptr: *mut HostState,
-    hotkey: HotkeyManager,
+    fg_hook: Option<HWINEVENTHOOK>,
     tray: Option<TrayIcon>,
     clipboard_listener: bool,
 }
@@ -355,20 +441,33 @@ impl WindowHost {
         };
 
         let dpi_scale = dpi_scale_for_hwnd(hwnd);
-        let state_ptr = Box::into_raw(Box::new(HostState::new(dpi_scale, is_dark, use_acrylic)));
+        let state_ptr = Box::into_raw(Box::new(HostState::new(hwnd, dpi_scale, is_dark, use_acrylic)));
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
         }
 
+        FOREGROUND_NOTIFY_HWND.store(hwnd.0 as isize, Ordering::Release);
+        let raw_hook = unsafe {
+            SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                None,
+                Some(win_event_proc),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        };
+        let fg_hook = (!raw_hook.is_invalid()).then_some(raw_hook);
+
         apply_backdrop(hwnd, is_dark, use_acrylic);
         let clipboard_listener = register_clipboard_listener(hwnd);
-        let hotkey = HotkeyManager::new(hwnd);
         let tray = Some(TrayIcon::new(hwnd, "Luma"));
 
         Ok(Self {
             hwnd,
             state_ptr,
-            hotkey,
+            fg_hook,
             tray,
             clipboard_listener,
         })
@@ -384,14 +483,41 @@ impl WindowHost {
         unsafe { (*self.state_ptr).dpi_scale.get() }
     }
 
-    #[inline]
-    pub fn hotkey(&self) -> &HotkeyManager {
-        &self.hotkey
+    pub fn register_hotkey_spec(&self, spec: &str) -> HotkeyRegistration {
+        unsafe { (*self.state_ptr).hotkey.borrow_mut().register_spec(spec) }
     }
 
-    #[inline]
-    pub fn hotkey_mut(&mut self) -> &mut HotkeyManager {
-        &mut self.hotkey
+    fn sync_hotkey_guard(&self) {
+        let state = unsafe { &*self.state_ptr };
+        let auto_reason = {
+            let disabled = state.disabled_apps.borrow();
+            should_suppress_hotkey(self.hwnd, state.pause_in_fullscreen.get(), &disabled)
+        };
+        state.auto_paused.set(auto_reason.is_some());
+        let manual = state.manual_paused.get();
+        let want_paused = manual || auto_reason.is_some();
+
+        {
+            let mut hk = state.hotkey.borrow_mut();
+            if want_paused {
+                hk.unregister();
+            } else {
+                let _ = hk.reregister();
+            }
+        }
+
+        if let Some(tray) = &self.tray {
+            let tip = if manual {
+                "Luma — Paused (Game Mode)"
+            } else if auto_reason == Some("excluded_app") {
+                "Luma — Auto-paused (Excluded app)"
+            } else if auto_reason == Some("fullscreen") {
+                "Luma — Auto-paused (Fullscreen)"
+            } else {
+                "Luma"
+            };
+            tray.set_tooltip(tip);
+        }
     }
 
     #[inline]
@@ -529,20 +655,60 @@ impl WindowHost {
                     PendingEvent::OpenTrayMenu => {
                         if let Some(tray) = &self.tray {
                             let prev = state.suppress_focus_hide.replace(true);
-                            let action = tray.show_context_menu();
+                            let action = tray.show_context_menu(state.manual_paused.get());
                             state.suppress_focus_hide.set(prev);
                             if let Some(act) = action {
-                                let cmd = match act {
-                                    TrayAction::Open => WindowCommand::ShowOverlay,
-                                    TrayAction::TogglePerfHud => WindowCommand::TogglePerfHud,
-                                    TrayAction::ReloadConfig => WindowCommand::ReloadConfig,
-                                    TrayAction::Quit => WindowCommand::Quit,
-                                };
-                                let is_quit = cmd == WindowCommand::Quit;
-                                callbacks.on_command(cmd);
-                                if is_quit {
-                                    state.quit_requested.set(true);
+                                match act {
+                                    TrayAction::TogglePause => {
+                                        let next = !state.manual_paused.get();
+                                        state.manual_paused.set(next);
+                                        self.sync_hotkey_guard();
+                                        callbacks.on_app_message(
+                                            WM_APP_HOTKEY_GUARD_CHANGED,
+                                            WPARAM(0),
+                                            LPARAM(0),
+                                        );
+                                    }
+                                    other => {
+                                        let cmd = match other {
+                                            TrayAction::Open => WindowCommand::ShowOverlay,
+                                            TrayAction::TogglePerfHud => WindowCommand::TogglePerfHud,
+                                            TrayAction::ReloadConfig => WindowCommand::ReloadConfig,
+                                            TrayAction::Quit => WindowCommand::Quit,
+                                            TrayAction::TogglePause => unreachable!(),
+                                        };
+                                        let is_quit = cmd == WindowCommand::Quit;
+                                        callbacks.on_command(cmd);
+                                        if is_quit {
+                                            state.quit_requested.set(true);
+                                        }
+                                    }
                                 }
+                            }
+                        }
+                    }
+                    PendingEvent::ForegroundChanged => {
+                        self.sync_hotkey_guard();
+                    }
+                    PendingEvent::HotkeyTriggered => {
+                        if is_hwnd_visible(self.hwnd) {
+                            callbacks.on_command(WindowCommand::ToggleOverlay);
+                        } else if state.manual_paused.get() {
+                            // Manually paused via Game Mode.
+                        } else {
+                            let suppressed = {
+                                let disabled = state.disabled_apps.borrow();
+                                should_suppress_hotkey(
+                                    self.hwnd,
+                                    state.pause_in_fullscreen.get(),
+                                    &disabled,
+                                )
+                                .is_some()
+                            };
+                            if suppressed {
+                                self.sync_hotkey_guard();
+                            } else {
+                                callbacks.on_command(WindowCommand::ToggleOverlay);
                             }
                         }
                     }
@@ -554,7 +720,17 @@ impl WindowHost {
 
 impl Drop for WindowHost {
     fn drop(&mut self) {
-        self.hotkey.unregister();
+        if let Some(hook) = self.fg_hook.take() {
+            unsafe {
+                let _ = UnhookWinEvent(hook);
+            }
+        }
+        FOREGROUND_NOTIFY_HWND.store(0, Ordering::Release);
+        if !self.state_ptr.is_null() {
+            unsafe {
+                (*self.state_ptr).hotkey.borrow_mut().unregister();
+            }
+        }
         self.tray.take();
         if self.clipboard_listener {
             unregister_clipboard_listener(self.hwnd);
@@ -660,8 +836,12 @@ unsafe extern "system" fn wndproc(
         }
         WM_HOTKEY => {
             if wparam.0 as i32 == HOTKEY_ID {
-                state.push(PendingEvent::Command(WindowCommand::ToggleOverlay));
+                state.push(PendingEvent::HotkeyTriggered);
             }
+            LRESULT(0)
+        }
+        WM_APP_FOREGROUND_CHANGED => {
+            state.push(PendingEvent::ForegroundChanged);
             LRESULT(0)
         }
         WM_APP_TOGGLE_OVERLAY => {

@@ -1973,7 +1973,7 @@ pub fn draw_settings(
         dc,
         brush,
         &formats.section,
-        "LUMA PLUGINS",
+        "PLUGINS & HOTKEY GUARD",
         D2D_RECT_F {
             left: OUTER_PAD + 2.0,
             top: top + 36.0,
@@ -2003,7 +2003,13 @@ pub fn draw_settings(
         return;
     }
 
-    let row_h = 56.0;
+    let compact_rows = state.plugin_toggles.len() > 5;
+    let row_h = if compact_rows { 46.0 } else { 56.0 };
+    let title_top_off = if compact_rows { 5.0 } else { 8.0 };
+    let title_bot_off = if compact_rows { 23.0 } else { 28.0 };
+    let sub_top_off = if compact_rows { 23.0 } else { 28.0 };
+    let sub_bot_off = if compact_rows { 41.0 } else { 48.0 };
+    let lbl_top_off = (row_h - 20.0) * 0.5;
     let mut y = list_rect.top + 6.0;
     for (idx, plugin) in state.plugin_toggles.iter().enumerate() {
         if y + row_h > list_rect.bottom {
@@ -2041,9 +2047,9 @@ pub fn draw_settings(
             plugin.name,
             D2D_RECT_F {
                 left: r.left,
-                top: y + 8.0,
+                top: y + title_top_off,
                 right: r.right - 84.0,
-                bottom: y + 28.0,
+                bottom: y + title_bot_off,
             },
             tokens.text_primary,
         );
@@ -2054,9 +2060,9 @@ pub fn draw_settings(
             plugin.description,
             D2D_RECT_F {
                 left: r.left,
-                top: y + 28.0,
+                top: y + sub_top_off,
                 right: r.right - 84.0,
-                bottom: y + 48.0,
+                bottom: y + sub_bot_off,
             },
             tokens.text_secondary,
         );
@@ -2079,9 +2085,9 @@ pub fn draw_settings(
             state_lbl,
             D2D_RECT_F {
                 left: sw_rect.left - 34.0,
-                top: y + 18.0,
+                top: y + lbl_top_off,
                 right: sw_rect.left - 6.0,
-                bottom: y + 38.0,
+                bottom: y + lbl_top_off + 20.0,
             },
             if plugin.enabled {
                 tokens.accent
