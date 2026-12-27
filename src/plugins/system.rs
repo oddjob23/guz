@@ -90,6 +90,83 @@ const STATIC_COMMANDS: &[StaticSystemCmd] = &[
         confirm: false,
     },
     StaticSystemCmd {
+        id: "sys:ms-language",
+        title: "Language & Region",
+        subtitle: "Windows display/screen language, preferred languages, and regional format",
+        keywords: "language display screen language region locale country format preferred keyboard input",
+        target: "ms-settings:regionlanguage",
+        icon: BuiltinIcon::Settings,
+        badge: "Settings",
+        can_elevate: false,
+        confirm: false,
+    },
+    StaticSystemCmd {
+        id: "sys:ms-typing",
+        title: "Typing & Keyboard Layout",
+        subtitle: "Keyboard input languages, spell check, autocorrect, and typing settings",
+        keywords: "typing keyboard language layout spell check autocorrect input ime",
+        target: "ms-settings:typing",
+        icon: BuiltinIcon::Settings,
+        badge: "Settings",
+        can_elevate: false,
+        confirm: false,
+    },
+    StaticSystemCmd {
+        id: "sys:ms-keyboard",
+        title: "Keyboard Settings",
+        subtitle: "Sticky keys, filter keys, Print Screen, and keyboard shortcuts",
+        keywords: "keyboard shortcuts sticky keys accessibility language input",
+        target: "ms-settings:easeofaccess-keyboard",
+        icon: BuiltinIcon::Settings,
+        badge: "Settings",
+        can_elevate: false,
+        confirm: false,
+    },
+    StaticSystemCmd {
+        id: "sys:ms-datetime",
+        title: "Date & Time",
+        subtitle: "Time zone, automatic clock sync, and date format",
+        keywords: "date time clock timezone region format language",
+        target: "ms-settings:dateandtime",
+        icon: BuiltinIcon::Settings,
+        badge: "Settings",
+        can_elevate: false,
+        confirm: false,
+    },
+    StaticSystemCmd {
+        id: "sys:ms-personalization",
+        title: "Personalization & Wallpaper",
+        subtitle: "Background, colors, themes, taskbar, and fonts",
+        keywords: "personalization wallpaper background theme colors taskbar fonts",
+        target: "ms-settings:personalization",
+        icon: BuiltinIcon::Settings,
+        badge: "Settings",
+        can_elevate: false,
+        confirm: false,
+    },
+    StaticSystemCmd {
+        id: "sys:ms-storage",
+        title: "Storage & Disk Cleanup",
+        subtitle: "Storage Sense, temporary files, and disk space",
+        keywords: "storage disk space cleanup temp files",
+        target: "ms-settings:storagesense",
+        icon: BuiltinIcon::Settings,
+        badge: "Settings",
+        can_elevate: false,
+        confirm: false,
+    },
+    StaticSystemCmd {
+        id: "sys:ms-power",
+        title: "Power & Battery",
+        subtitle: "Screen timeout, sleep, and power mode",
+        keywords: "power battery sleep screen timeout energy",
+        target: "ms-settings:powersleep",
+        icon: BuiltinIcon::Settings,
+        badge: "Settings",
+        can_elevate: false,
+        confirm: false,
+    },
+    StaticSystemCmd {
         id: "sys:ms-sound",
         title: "Sound Settings",
         subtitle: "Output, input, and volume mixer",
@@ -588,14 +665,67 @@ fn score_command(cmd: &StaticSystemCmd, q: &str) -> i32 {
         return 740;
     }
     let words: Vec<&str> = q.split_whitespace().collect();
-    if !words.is_empty()
-        && words
-            .iter()
-            .all(|w| title.contains(w) || cmd.keywords.contains(w))
+    if words.is_empty() {
+        return 0;
+    }
+    if words
+        .iter()
+        .all(|w| title.contains(w) || cmd.keywords.contains(w))
     {
         return 640;
     }
+    if words.iter().all(|w| {
+        title.contains(w)
+            || cmd.keywords.contains(w)
+            || (w.len() >= 4
+                && (title.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| within_one_edit(w.as_bytes(), t.as_bytes()))
+                    || cmd.keywords.split_whitespace().any(|t| within_one_edit(w.as_bytes(), t.as_bytes()))))
+    }) {
+        return 540;
+    }
     0
+}
+
+/// Zero-alloc check for exact match or <= 1 edit (insert, delete, substitute, adjacent swap).
+fn within_one_edit(a: &[u8], b: &[u8]) -> bool {
+    let la = a.len();
+    let lb = b.len();
+    if la.abs_diff(lb) > 1 {
+        return false;
+    }
+    if la == lb {
+        let mut diffs = 0usize;
+        let mut first = 0usize;
+        let mut second = 0usize;
+        for i in 0..la {
+            if a[i] != b[i] {
+                if diffs == 0 {
+                    first = i;
+                } else if diffs == 1 {
+                    second = i;
+                } else {
+                    return false;
+                }
+                diffs += 1;
+            }
+        }
+        return diffs <= 1
+            || (diffs == 2 && second == first + 1 && a[first] == b[second] && a[second] == b[first]);
+    }
+    let (short, long) = if la < lb { (a, b) } else { (b, a) };
+    let (mut i, mut j, mut skipped) = (0usize, 0usize, false);
+    while i < short.len() && j < long.len() {
+        if short[i] == long[j] {
+            i += 1;
+            j += 1;
+        } else if !skipped {
+            skipped = true;
+            j += 1;
+        } else {
+            return false;
+        }
+    }
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -889,4 +1019,52 @@ fn toggle_dark_mode() -> Result<bool, String> {
 fn wide_null_to_string(buf: &[u16]) -> String {
     let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..len])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn query_titles(q: &str) -> Vec<String> {
+        let plugin = SystemPlugin::new();
+        let idx = crate::core::IndexSnapshot::default();
+        let mut out = Vec::new();
+        plugin.query(
+            &QueryCtx {
+                raw_query: q,
+                trimmed: q,
+                active_category: Category::All,
+                index: &idx,
+                max_results: 16,
+            },
+            &mut out,
+        );
+        out.sort_by(|a, b| b.score.cmp(&a.score));
+        out.into_iter().map(|r| r.title).collect()
+    }
+
+    #[test]
+    fn language_typo_and_keyboard_queries_match() {
+        let lang = query_titles("language");
+        assert!(lang.iter().any(|t| t == "Language & Region"));
+        assert!(lang.iter().any(|t| t == "Typing & Keyboard Layout"));
+
+        let typo = query_titles("languge");
+        assert!(typo.iter().any(|t| t == "Language & Region"));
+
+        let screen = query_titles("screen language");
+        assert!(screen.iter().any(|t| t == "Language & Region"));
+
+        let kb = query_titles("keyboard");
+        assert!(kb.iter().any(|t| t == "Keyboard Settings"));
+        assert!(kb.iter().any(|t| t == "Typing & Keyboard Layout"));
+    }
+
+    #[test]
+    fn one_edit_checks_insert_delete_sub_and_swap() {
+        assert!(within_one_edit(b"languge", b"language"));
+        assert!(within_one_edit(b"keybord", b"keyboard"));
+        assert!(within_one_edit(b"setitngs", b"settings"));
+        assert!(!within_one_edit(b"abc", b"xyz"));
+    }
 }
