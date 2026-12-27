@@ -620,7 +620,7 @@ fn draw_result_list(
         let mut text_right = row_rect.right - 10.0;
         if let Some(badge) = item.badge.as_deref() {
             if !badge.is_empty() {
-                let bw = (formats.measure_text_width(badge, &formats.badge) + 14.0).clamp(32.0, 92.0);
+                let bw = (formats.measure_text_width(badge, &formats.badge) + 14.0).clamp(32.0, 108.0);
                 let b_rect = D2D_RECT_F {
                     left: text_right - bw,
                     top: ry + (ROW_H - 20.0) * 0.5,

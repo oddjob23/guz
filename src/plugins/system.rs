@@ -73,9 +73,223 @@ struct StaticSystemCmd {
     target: &'static str,
     icon: BuiltinIcon,
     badge: &'static str,
+    shortcut: Option<&'static str>,
     can_elevate: bool,
     confirm: bool,
 }
+
+struct WindowsShortcut {
+    id: &'static str,
+    title: &'static str,
+    subtitle: &'static str,
+    badge: &'static str,
+    keys: &'static str,
+    alternate: Option<&'static str>,
+    keywords: &'static str,
+    target: &'static str,
+    icon: BuiltinIcon,
+}
+
+const STATIC_SHORTCUTS: &[WindowsShortcut] = &[
+    WindowsShortcut {
+        id: "sys:sc-lang",
+        title: "Switch Keyboard Language",
+        subtitle: "Cycle installed keyboard input languages & layouts",
+        badge: "Win+Space",
+        keys: "Win + Space",
+        alternate: Some("Left Alt + Shift"),
+        keywords: "language keyboard layout input switch ime qwertz qwerty typing locale shortcut shortcuts hotkey hotkeys",
+        target: "ms-settings:regionlanguage",
+        icon: BuiltinIcon::Settings,
+    },
+    WindowsShortcut {
+        id: "sys:sc-snip",
+        title: "Screenshot / Snip Area",
+        subtitle: "Capture a region, window, or full screen",
+        badge: "Win+Shift+S",
+        keys: "Win + Shift + S",
+        alternate: Some("Print Screen"),
+        keywords: "screenshot snip capture screen region clip image shortcut shortcuts hotkey hotkeys",
+        target: "ms-screenclip:",
+        icon: BuiltinIcon::Monitor,
+    },
+    WindowsShortcut {
+        id: "sys:sc-emoji",
+        title: "Emoji, Symbols & GIFs",
+        subtitle: "Open the Windows emoji, kaomoji, and symbol picker",
+        badge: "Win+.",
+        keys: "Win + .",
+        alternate: Some("Win + ;"),
+        keywords: "emoji emoticon symbol kaomoji gif special characters picker shortcut shortcuts hotkey hotkeys",
+        target: "",
+        icon: BuiltinIcon::Settings,
+    },
+    WindowsShortcut {
+        id: "sys:sc-clip",
+        title: "Windows Clipboard History",
+        subtitle: "Open built-in Windows clipboard history popup",
+        badge: "Win+V",
+        keys: "Win + V",
+        alternate: None,
+        keywords: "clipboard history paste win v shortcut shortcuts hotkey hotkeys",
+        target: "ms-settings:clipboard",
+        icon: BuiltinIcon::Clipboard,
+    },
+    WindowsShortcut {
+        id: "sys:sc-voice",
+        title: "Voice Typing / Dictation",
+        subtitle: "Start Windows speech-to-text dictation in any text box",
+        badge: "Win+H",
+        keys: "Win + H",
+        alternate: None,
+        keywords: "voice typing dictation speech to text microphone speak shortcut shortcuts hotkey hotkeys",
+        target: "ms-settings:speech",
+        icon: BuiltinIcon::Audio,
+    },
+    WindowsShortcut {
+        id: "sys:sc-quick",
+        title: "Quick Settings (Wi-Fi, BT, Audio)",
+        subtitle: "Open taskbar Quick Settings flyout",
+        badge: "Win+A",
+        keys: "Win + A",
+        alternate: None,
+        keywords: "quick settings action center wifi bluetooth brightness volume flyout shortcut shortcuts hotkey hotkeys",
+        target: "ms-settings:network",
+        icon: BuiltinIcon::Settings,
+    },
+    WindowsShortcut {
+        id: "sys:sc-notif",
+        title: "Notifications & Calendar",
+        subtitle: "Toggle Windows Notification Center and calendar",
+        badge: "Win+N",
+        keys: "Win + N",
+        alternate: None,
+        keywords: "notifications calendar clock focus do not disturb alerts shortcut shortcuts hotkey hotkeys",
+        target: "ms-settings:notifications",
+        icon: BuiltinIcon::Settings,
+    },
+    WindowsShortcut {
+        id: "sys:sc-project",
+        title: "Project / Second Screen Mode",
+        subtitle: "Switch Duplicate, Extend, or Second Screen Only",
+        badge: "Win+P",
+        keys: "Win + P",
+        alternate: None,
+        keywords: "project display duplicate extend second screen monitor presentation shortcut shortcuts hotkey hotkeys",
+        target: "ms-settings:display",
+        icon: BuiltinIcon::Monitor,
+    },
+    WindowsShortcut {
+        id: "sys:sc-snap",
+        title: "Snap Layouts (Tile Windows)",
+        subtitle: "Show Windows 11 Snap Layout grids for the active window",
+        badge: "Win+Z",
+        keys: "Win + Z",
+        alternate: Some("Win + ← / → / ↑ / ↓"),
+        keywords: "snap layout tile split screen window arrange half quarter multitask shortcut shortcuts hotkey hotkeys",
+        target: "ms-settings:multitasking",
+        icon: BuiltinIcon::Window,
+    },
+    WindowsShortcut {
+        id: "sys:sc-desktop",
+        title: "Show / Hide Desktop",
+        subtitle: "Minimize or restore all open windows at once",
+        badge: "Win+D",
+        keys: "Win + D",
+        alternate: Some("Win + M (minimize all)"),
+        keywords: "show desktop minimize all windows hide peek shortcut shortcuts hotkey hotkeys",
+        target: "",
+        icon: BuiltinIcon::Window,
+    },
+    WindowsShortcut {
+        id: "sys:sc-vdesktop",
+        title: "Task View & Virtual Desktops",
+        subtitle: "View all windows and manage virtual desktops",
+        badge: "Win+Tab",
+        keys: "Win + Tab",
+        alternate: Some("Win + Ctrl + D (new) · Win + Ctrl + ←/→ (switch)"),
+        keywords: "virtual desktop task view workspaces switch desktop overview shortcut shortcuts hotkey hotkeys",
+        target: "ms-settings:multitasking",
+        icon: BuiltinIcon::Window,
+    },
+    WindowsShortcut {
+        id: "sys:sc-taskmgr",
+        title: "Task Manager",
+        subtitle: "Open Windows Task Manager directly",
+        badge: "Ctrl+Shift+Esc",
+        keys: "Ctrl + Shift + Esc",
+        alternate: None,
+        keywords: "task manager cpu ram gpu processes performance kill monitor shortcut shortcuts hotkey hotkeys",
+        target: "taskmgr.exe",
+        icon: BuiltinIcon::Terminal,
+    },
+    WindowsShortcut {
+        id: "sys:sc-explorer",
+        title: "File Explorer",
+        subtitle: "Open a new File Explorer window",
+        badge: "Win+E",
+        keys: "Win + E",
+        alternate: None,
+        keywords: "file explorer folder files directory shortcut shortcuts hotkey hotkeys",
+        target: "explorer.exe",
+        icon: BuiltinIcon::Folder,
+    },
+    WindowsShortcut {
+        id: "sys:sc-settings",
+        title: "Windows Settings",
+        subtitle: "Open the Windows Settings app",
+        badge: "Win+I",
+        keys: "Win + I",
+        alternate: None,
+        keywords: "windows settings preferences control panel shortcut shortcuts hotkey hotkeys",
+        target: "ms-settings:",
+        icon: BuiltinIcon::Settings,
+    },
+    WindowsShortcut {
+        id: "sys:sc-run",
+        title: "Run Dialog",
+        subtitle: "Open the classic Windows Run command box",
+        badge: "Win+R",
+        keys: "Win + R",
+        alternate: None,
+        keywords: "run dialog command execute shortcut shortcuts hotkey hotkeys",
+        target: "",
+        icon: BuiltinIcon::Terminal,
+    },
+    WindowsShortcut {
+        id: "sys:sc-powermenu",
+        title: "Power User Menu (Quick Link)",
+        subtitle: "Open Win+X menu for Terminal, Disk Mgmt, Device Mgr, Shutdown",
+        badge: "Win+X",
+        keys: "Win + X",
+        alternate: None,
+        keywords: "power user menu quick link admin terminal shutdown shortcut shortcuts hotkey hotkeys",
+        target: "",
+        icon: BuiltinIcon::Power,
+    },
+    WindowsShortcut {
+        id: "sys:sc-magnifier",
+        title: "Magnifier (Zoom In / Out)",
+        subtitle: "Zoom the screen in with Magnifier",
+        badge: "Win++",
+        keys: "Win + +",
+        alternate: Some("Win + - (out) · Win + Esc (close)"),
+        keywords: "magnifier zoom accessibility screen enlarge shortcut shortcuts hotkey hotkeys",
+        target: "ms-settings:easeofaccess-magnifier",
+        icon: BuiltinIcon::Settings,
+    },
+    WindowsShortcut {
+        id: "sys:sc-cast",
+        title: "Cast to Wireless Display",
+        subtitle: "Connect to Miracast or wireless displays/audio",
+        badge: "Win+K",
+        keys: "Win + K",
+        alternate: None,
+        keywords: "cast wireless display miracast tv screen share shortcut shortcuts hotkey hotkeys",
+        target: "ms-settings:connecteddevices",
+        icon: BuiltinIcon::Monitor,
+    },
+];
 
 const STATIC_COMMANDS: &[StaticSystemCmd] = &[
     StaticSystemCmd {
@@ -86,6 +300,7 @@ const STATIC_COMMANDS: &[StaticSystemCmd] = &[
         target: "",
         icon: BuiltinIcon::Settings,
         badge: "Luma",
+        shortcut: Some("Ctrl + ,"),
         can_elevate: false,
         confirm: false,
     },
@@ -97,6 +312,7 @@ const STATIC_COMMANDS: &[StaticSystemCmd] = &[
         target: "ms-settings:regionlanguage",
         icon: BuiltinIcon::Settings,
         badge: "Settings",
+        shortcut: Some("Win + Space (switch keyboard layout)"),
         can_elevate: false,
         confirm: false,
     },
@@ -108,6 +324,7 @@ const STATIC_COMMANDS: &[StaticSystemCmd] = &[
         target: "ms-settings:typing",
         icon: BuiltinIcon::Settings,
         badge: "Settings",
+        shortcut: Some("Win + Space · Left Alt + Shift"),
         can_elevate: false,
         confirm: false,
     },
@@ -119,6 +336,7 @@ const STATIC_COMMANDS: &[StaticSystemCmd] = &[
         target: "ms-settings:easeofaccess-keyboard",
         icon: BuiltinIcon::Settings,
         badge: "Settings",
+        shortcut: None,
         can_elevate: false,
         confirm: false,
     },
@@ -130,6 +348,7 @@ const STATIC_COMMANDS: &[StaticSystemCmd] = &[
         target: "ms-settings:dateandtime",
         icon: BuiltinIcon::Settings,
         badge: "Settings",
+        shortcut: None,
         can_elevate: false,
         confirm: false,
     },
@@ -141,6 +360,7 @@ const STATIC_COMMANDS: &[StaticSystemCmd] = &[
         target: "ms-settings:personalization",
         icon: BuiltinIcon::Settings,
         badge: "Settings",
+        shortcut: None,
         can_elevate: false,
         confirm: false,
     },
@@ -152,6 +372,7 @@ const STATIC_COMMANDS: &[StaticSystemCmd] = &[
         target: "ms-settings:storagesense",
         icon: BuiltinIcon::Settings,
         badge: "Settings",
+        shortcut: None,
         can_elevate: false,
         confirm: false,
     },
@@ -163,6 +384,7 @@ const STATIC_COMMANDS: &[StaticSystemCmd] = &[
         target: "ms-settings:powersleep",
         icon: BuiltinIcon::Settings,
         badge: "Settings",
+        shortcut: None,
         can_elevate: false,
         confirm: false,
     },
@@ -174,6 +396,7 @@ const STATIC_COMMANDS: &[StaticSystemCmd] = &[
         target: "ms-settings:sound",
         icon: BuiltinIcon::Audio,
         badge: "Settings",
+        shortcut: None,
         can_elevate: false,
         confirm: false,
     },
@@ -185,6 +408,7 @@ const STATIC_COMMANDS: &[StaticSystemCmd] = &[
         target: "ms-settings:bluetooth",
         icon: BuiltinIcon::Settings,
         badge: "Settings",
+        shortcut: None,
         can_elevate: false,
         confirm: false,
     },
@@ -196,6 +420,7 @@ const STATIC_COMMANDS: &[StaticSystemCmd] = &[
         target: "ms-settings:display",
         icon: BuiltinIcon::Monitor,
         badge: "Settings",
+        shortcut: Some("Win + P (project / multi-display)"),
         can_elevate: false,
         confirm: false,
     },
@@ -207,6 +432,7 @@ const STATIC_COMMANDS: &[StaticSystemCmd] = &[
         target: "ms-settings:network",
         icon: BuiltinIcon::Settings,
         badge: "Settings",
+        shortcut: None,
         can_elevate: false,
         confirm: false,
     },
@@ -218,6 +444,7 @@ const STATIC_COMMANDS: &[StaticSystemCmd] = &[
         target: "ms-settings:startupapps",
         icon: BuiltinIcon::Settings,
         badge: "Settings",
+        shortcut: None,
         can_elevate: false,
         confirm: false,
     },
@@ -229,6 +456,7 @@ const STATIC_COMMANDS: &[StaticSystemCmd] = &[
         target: "ms-settings:windowsupdate",
         icon: BuiltinIcon::Settings,
         badge: "Settings",
+        shortcut: None,
         can_elevate: false,
         confirm: false,
     },
@@ -240,6 +468,7 @@ const STATIC_COMMANDS: &[StaticSystemCmd] = &[
         target: "ms-settings:appsfeatures",
         icon: BuiltinIcon::Settings,
         badge: "Settings",
+        shortcut: None,
         can_elevate: false,
         confirm: false,
     },
@@ -251,6 +480,7 @@ const STATIC_COMMANDS: &[StaticSystemCmd] = &[
         target: "services.msc",
         icon: BuiltinIcon::Settings,
         badge: "Admin Tool",
+        shortcut: None,
         can_elevate: true,
         confirm: false,
     },
@@ -262,6 +492,7 @@ const STATIC_COMMANDS: &[StaticSystemCmd] = &[
         target: "devmgmt.msc",
         icon: BuiltinIcon::Settings,
         badge: "Admin Tool",
+        shortcut: None,
         can_elevate: true,
         confirm: false,
     },
@@ -273,6 +504,7 @@ const STATIC_COMMANDS: &[StaticSystemCmd] = &[
         target: "ncpa.cpl",
         icon: BuiltinIcon::Settings,
         badge: "Control Panel",
+        shortcut: None,
         can_elevate: true,
         confirm: false,
     },
@@ -284,6 +516,7 @@ const STATIC_COMMANDS: &[StaticSystemCmd] = &[
         target: "sysdm.cpl",
         icon: BuiltinIcon::Settings,
         badge: "Control Panel",
+        shortcut: None,
         can_elevate: true,
         confirm: false,
     },
@@ -295,6 +528,7 @@ const STATIC_COMMANDS: &[StaticSystemCmd] = &[
         target: "",
         icon: BuiltinIcon::Power,
         badge: "Utility",
+        shortcut: None,
         can_elevate: false,
         confirm: false,
     },
@@ -305,7 +539,8 @@ const STATIC_COMMANDS: &[StaticSystemCmd] = &[
         keywords: "lock screen workstation sign out security",
         target: "",
         icon: BuiltinIcon::Shield,
-        badge: "Power",
+        badge: "Win+L",
+        shortcut: Some("Win + L"),
         can_elevate: false,
         confirm: false,
     },
@@ -317,6 +552,7 @@ const STATIC_COMMANDS: &[StaticSystemCmd] = &[
         target: "",
         icon: BuiltinIcon::Power,
         badge: "Power",
+        shortcut: None,
         can_elevate: false,
         confirm: false,
     },
@@ -328,6 +564,7 @@ const STATIC_COMMANDS: &[StaticSystemCmd] = &[
         target: "",
         icon: BuiltinIcon::Power,
         badge: "Confirm",
+        shortcut: None,
         can_elevate: false,
         confirm: true,
     },
@@ -339,6 +576,7 @@ const STATIC_COMMANDS: &[StaticSystemCmd] = &[
         target: "",
         icon: BuiltinIcon::Power,
         badge: "Confirm",
+        shortcut: None,
         can_elevate: false,
         confirm: true,
     },
@@ -350,6 +588,7 @@ const STATIC_COMMANDS: &[StaticSystemCmd] = &[
         target: "",
         icon: BuiltinIcon::Warning,
         badge: "Utility",
+        shortcut: None,
         can_elevate: false,
         confirm: false,
     },
@@ -361,6 +600,7 @@ const STATIC_COMMANDS: &[StaticSystemCmd] = &[
         target: "",
         icon: BuiltinIcon::Settings,
         badge: "Utility",
+        shortcut: None,
         can_elevate: false,
         confirm: false,
     },
@@ -372,6 +612,7 @@ const STATIC_COMMANDS: &[StaticSystemCmd] = &[
         target: "",
         icon: BuiltinIcon::Terminal,
         badge: "Utility",
+        shortcut: None,
         can_elevate: false,
         confirm: false,
     },
@@ -452,7 +693,7 @@ impl LauncherPlugin for SystemPlugin {
             let score = if trimmed.is_empty() {
                 500
             } else {
-                score_command(cmd, &lower)
+                score_text_and_keywords(cmd.title, cmd.keywords, &lower)
             };
             if score <= 0 {
                 continue;
@@ -473,6 +714,13 @@ impl LauncherPlugin for SystemPlugin {
                     icon: BuiltinIcon::Shield,
                 });
             }
+            let mut preview_meta = Vec::new();
+            if let Some(sc) = cmd.shortcut {
+                preview_meta.push(("Shortcut", sc.to_string()));
+            }
+            if !cmd.target.is_empty() {
+                preview_meta.push(("Target", cmd.target.to_string()));
+            }
             out.push(ResultItem {
                 id: cmd.id.to_string(),
                 plugin_id: self.id(),
@@ -488,13 +736,66 @@ impl LauncherPlugin for SystemPlugin {
                 },
                 badge: Some(cmd.badge.to_string()),
                 inline_control: None,
-                preview_meta: if !cmd.target.is_empty() {
-                    vec![("Target", cmd.target.to_string())]
-                } else {
-                    Vec::new()
-                },
+                preview_meta,
                 actions,
             });
+        }
+
+        if !trimmed.is_empty() {
+            for sc in STATIC_SHORTCUTS {
+                let score = score_text_and_keywords(sc.title, sc.keywords, &lower);
+                if score <= 0 {
+                    continue;
+                }
+                let mut preview_meta = vec![("Shortcut", sc.keys.to_string())];
+                if let Some(alt) = sc.alternate {
+                    preview_meta.push(("Alternate", alt.to_string()));
+                }
+                preview_meta.push(("Scope", "Windows global shortcut".to_string()));
+                if !sc.target.is_empty() {
+                    preview_meta.push(("Settings", sc.target.to_string()));
+                }
+                let actions = if !sc.target.is_empty() {
+                    vec![
+                        ActionItem {
+                            label: "Open Settings",
+                            shortcut: "↵",
+                            kind: ActionKind::Primary,
+                            badge: None,
+                            icon: sc.icon,
+                        },
+                        ActionItem {
+                            label: "Copy Shortcut",
+                            shortcut: "Ctrl+C",
+                            kind: ActionKind::CopyPath,
+                            badge: None,
+                            icon: BuiltinIcon::Clipboard,
+                        },
+                    ]
+                } else {
+                    vec![ActionItem {
+                        label: "Copy Shortcut",
+                        shortcut: "↵",
+                        kind: ActionKind::Primary,
+                        badge: None,
+                        icon: BuiltinIcon::Clipboard,
+                    }]
+                };
+                out.push(ResultItem {
+                    id: sc.id.to_string(),
+                    plugin_id: self.id(),
+                    category: Category::System,
+                    title: sc.title.to_string(),
+                    subtitle: sc.subtitle.to_string(),
+                    score,
+                    icon: IconRef::Builtin(sc.icon),
+                    shortcut_hint: Some(sc.badge),
+                    badge: Some(sc.badge.to_string()),
+                    inline_control: None,
+                    preview_meta,
+                    actions,
+                });
+            }
         }
     }
 
@@ -534,6 +835,20 @@ impl LauncherPlugin for SystemPlugin {
             }
             return ExecOutcome::KeepOpen {
                 toast: Some("Window is no longer open".to_string()),
+            };
+        }
+
+        // Static Windows shortcut hints.
+        if let Some(sc) = STATIC_SHORTCUTS.iter().find(|s| s.id == item_id) {
+            if action == ActionKind::CopyPath || sc.target.is_empty() {
+                return ExecOutcome::CopyToClipboard(sc.keys.to_string());
+            }
+            return ExecOutcome::Launch {
+                target: sc.target.to_string(),
+                args: None,
+                working_dir: None,
+                elevated: false,
+                aumid: None,
             };
         }
 
@@ -651,8 +966,8 @@ impl LauncherPlugin for SystemPlugin {
     }
 }
 
-fn score_command(cmd: &StaticSystemCmd, q: &str) -> i32 {
-    let title = cmd.title.to_ascii_lowercase();
+fn score_text_and_keywords(title_raw: &str, keywords: &str, q: &str) -> i32 {
+    let title = title_raw.to_ascii_lowercase();
     if title == q {
         return 920;
     }
@@ -668,16 +983,16 @@ fn score_command(cmd: &StaticSystemCmd, q: &str) -> i32 {
     }
     if words
         .iter()
-        .all(|w| title.contains(w) || cmd.keywords.contains(w))
+        .all(|w| title.contains(w) || keywords.contains(w))
     {
         return 640;
     }
     if words.iter().all(|w| {
         title.contains(w)
-            || cmd.keywords.contains(w)
+            || keywords.contains(w)
             || (w.len() >= 4
                 && (title.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| within_one_edit(w.as_bytes(), t.as_bytes()))
-                    || cmd.keywords.split_whitespace().any(|t| within_one_edit(w.as_bytes(), t.as_bytes()))))
+                    || keywords.split_whitespace().any(|t| within_one_edit(w.as_bytes(), t.as_bytes()))))
     }) {
         return 540;
     }
@@ -1064,5 +1379,50 @@ mod tests {
         assert!(within_one_edit(b"keybord", b"keyboard"));
         assert!(within_one_edit(b"setitngs", b"settings"));
         assert!(!within_one_edit(b"abc", b"xyz"));
+    }
+
+    #[test]
+    fn shortcuts_match_language_intent_and_browse_all() {
+        let plugin = SystemPlugin::new();
+        let idx = crate::core::IndexSnapshot::default();
+        let run = |q: &str| {
+            let mut out = Vec::new();
+            plugin.query(
+                &QueryCtx {
+                    raw_query: q,
+                    trimmed: q,
+                    active_category: Category::All,
+                    index: &idx,
+                    max_results: 32,
+                },
+                &mut out,
+            );
+            out
+        };
+
+        for q in ["language", "langauage"] {
+            let hits = run(q);
+            assert!(
+                hits.iter().any(|r| {
+                    r.title == "Switch Keyboard Language"
+                        && r.badge.as_deref() == Some("Win+Space")
+                }),
+                "missing Win+Space shortcut for query {q}"
+            );
+        }
+
+        let snip = run("screenshot");
+        assert!(snip.iter().any(|r| {
+            r.title == "Screenshot / Snip Area" && r.badge.as_deref() == Some("Win+Shift+S")
+        }));
+
+        let all_sc = run("shortcuts");
+        let sc_count = all_sc.iter().filter(|r| r.id.starts_with("sys:sc-")).count();
+        assert!(sc_count >= 15, "expected >= 15 shortcuts, got {sc_count}");
+
+        match plugin.execute("sys:sc-lang", ActionKind::CopyPath) {
+            ExecOutcome::CopyToClipboard(s) => assert_eq!(s, "Win + Space"),
+            other => panic!("expected CopyToClipboard, got {other:?}"),
+        }
     }
 }
