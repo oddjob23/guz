@@ -835,7 +835,7 @@ unsafe extern "system" fn wndproc(
 fn handle_key(hwnd: HWND, state: &HostState, vk: u16, ctrl: bool, shift: bool, alt: bool) -> bool {
     const VK_A: u16 = b'A' as u16;
     const VK_1: u16 = b'1' as u16;
-    const VK_6: u16 = b'6' as u16;
+    const VK_7: u16 = b'7' as u16;
     const VK_C: u16 = b'C' as u16;
     const VK_O: u16 = b'O' as u16;
     const VK_P: u16 = b'P' as u16;
@@ -956,7 +956,7 @@ fn handle_key(hwnd: HWND, state: &HostState, vk: u16, ctrl: bool, shift: bool, a
                 state.push(PendingEvent::Command(WindowCommand::CycleCategory(1)));
                 return true;
             }
-            VK_1..=VK_6 => {
+            VK_1..=VK_7 => {
                 let idx = (vk - VK_1) as usize;
                 state.push(PendingEvent::AppMessage(
                     WM_APP_SELECT_CATEGORY,

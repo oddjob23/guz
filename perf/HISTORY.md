@@ -11,3 +11,4 @@
 | 2026-12-27 19:00:36 | ux-polish-7fixes | 841 | .text=644KB, .rdata=173.5KB, .pdata=19KB, .reloc=3KB, .data=0.5KB | 0.29 | 26.86 | 0.0000 | 6.212 | 248.9 | 691.98 | 1.794 | 1.909 | 0 | PASS (ActiveWS=50.12MB, WarmWake=6.215ms, Init=57.609ms) |
 | 2026-12-27 19:03:23 | hold-to-delete | 845.5 | .text=648KB, .rdata=174KB, .pdata=19KB, .reloc=3KB, .data=0.5KB | 0.30 | 27.84 | 0.0000 | 9.627 | 312.2 | 644.23 | 1.898 | 3.725 | 0 | PASS (ActiveWS=51.94MB, WarmWake=9.629ms, Init=58.094ms) |
 | 2026-12-27 19:04:59 | fix-compact-layout | 846 | .text=648.5KB, .rdata=174KB, .pdata=19KB, .reloc=3KB, .data=0.5KB | 0.25 | 26.40 | 0.0000 | 9.316 | 286.3 | 714.52 | 1.815 | 1.906 | 0 | PASS (ActiveWS=50.92MB, WarmWake=9.318ms, Init=66.092ms) |
+| 2026-12-27 19:06:42 | clipboard-ux | 847 | .text=649.5KB, .rdata=174KB, .pdata=19KB, .reloc=3KB, .data=0.5KB | 0.30 | 27.03 | 0.0000 | 9.713 | 277.7 | 697.99 | 1.850 | 2.031 | 0 | PASS (ActiveWS=51.31MB, WarmWake=9.715ms, Init=58.857ms) |

@@ -160,15 +160,18 @@ impl LauncherPlugin for ClipboardPlugin {
     }
 
     fn query(&self, ctx: &QueryCtx<'_>, out: &mut Vec<ResultItem>) {
-        let q = ctx.trimmed.to_ascii_lowercase();
-        if q.is_empty() && ctx.active_category != Category::Clipboard {
+        let stripped = strip_clipboard_prefix(ctx.trimmed);
+        let q = stripped.to_ascii_lowercase();
+        let is_explicit_clip = ctx.active_category == Category::Clipboard
+            || is_clipboard_prefix(ctx.trimmed);
+        if q.is_empty() && !is_explicit_clip {
             return;
         }
         let Ok(entries) = self.entries.lock() else {
             return;
         };
 
-        if entries.is_empty() && ctx.active_category == Category::Clipboard {
+        if entries.is_empty() && is_explicit_clip {
             out.push(ResultItem {
                 id: "cb:empty".to_string(),
                 plugin_id: self.id(),
@@ -231,7 +234,13 @@ impl LauncherPlugin for ClipboardPlugin {
                 ClipKind::Url => (
                     IconRef::Builtin(BuiltinIcon::Link),
                     if entry.pinned { "Pinned · Link" } else { "Link" },
-                    None,
+                    Some(InlineControl::FilePreview {
+                        title: entry.preview.clone(),
+                        file_type: "URL Link".to_string(),
+                        size_label: format!("{} chars", entry.text.chars().count()),
+                        modified_label: "Clipboard".to_string(),
+                        snippet_lines: wrap_preview_lines(&entry.text, 44, 10),
+                    }),
                 ),
                 ClipKind::Code => {
                     let snippet_lines: Vec<String> = entry
@@ -253,22 +262,13 @@ impl LauncherPlugin for ClipboardPlugin {
                     )
                 }
                 ClipKind::Text => {
-                    let inline = if entry.text.contains('\n') {
-                        Some(InlineControl::FilePreview {
-                            title: entry.preview.clone(),
-                            file_type: "Text".to_string(),
-                            size_label: format!("{} chars", entry.text.chars().count()),
-                            modified_label: "Clipboard".to_string(),
-                            snippet_lines: entry
-                                .text
-                                .lines()
-                                .take(12)
-                                .map(|l| truncate_chars(l, 120))
-                                .collect(),
-                        })
-                    } else {
-                        None
-                    };
+                    let inline = Some(InlineControl::FilePreview {
+                        title: entry.preview.clone(),
+                        file_type: "Text".to_string(),
+                        size_label: format!("{} chars", entry.text.chars().count()),
+                        modified_label: "Clipboard".to_string(),
+                        snippet_lines: wrap_preview_lines(&entry.text, 44, 12),
+                    });
                     (
                         IconRef::Builtin(if entry.pinned {
                             BuiltinIcon::Pin
@@ -584,6 +584,55 @@ fn make_preview(text: &str) -> String {
     truncate_chars(first_line, 72)
 }
 
+fn is_clipboard_prefix(trimmed: &str) -> bool {
+    let lower = trimmed.to_ascii_lowercase();
+    matches!(lower.as_str(), "clipboard" | "clip" | "cb")
+        || lower.starts_with("clipboard ")
+        || lower.starts_with("clip ")
+        || lower.starts_with("cb ")
+}
+
+fn strip_clipboard_prefix(trimmed: &str) -> &str {
+    let lower = trimmed.to_ascii_lowercase();
+    for prefix in ["clipboard ", "clip ", "cb "] {
+        if lower.starts_with(prefix) {
+            return trimmed[prefix.len()..].trim();
+        }
+    }
+    if matches!(lower.as_str(), "clipboard" | "clip" | "cb") {
+        return "";
+    }
+    trimmed
+}
+
+fn wrap_preview_lines(text: &str, max_width: usize, max_lines: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    for raw in text.lines() {
+        if lines.len() >= max_lines {
+            break;
+        }
+        let mut cur = raw;
+        if cur.is_empty() {
+            lines.push(String::new());
+            continue;
+        }
+        while !cur.is_empty() && lines.len() < max_lines {
+            let mut count = 0usize;
+            let mut split_idx = cur.len();
+            for (bi, _) in cur.char_indices() {
+                if count == max_width {
+                    split_idx = bi;
+                    break;
+                }
+                count += 1;
+            }
+            lines.push(cur[..split_idx].to_string());
+            cur = &cur[split_idx..];
+        }
+    }
+    lines
+}
+
 fn truncate_chars(s: &str, max_chars: usize) -> String {
     let mut chars = s.chars();
     let head: String = chars.by_ref().take(max_chars).collect();
@@ -623,5 +672,40 @@ mod tests {
             ClipKind::Code
         ));
         assert!(matches!(classify_text("hello world"), ClipKind::Text));
+    }
+
+    #[test]
+    fn clipboard_prefix_lists_all_and_filters() {
+        let cb = ClipboardPlugin::new();
+        cb.push_text("hello world".to_string());
+        cb.push_text("cargo build --release".to_string());
+        let empty_idx = crate::core::IndexSnapshot::default();
+        let mut out = Vec::new();
+        cb.query(
+            &QueryCtx {
+                raw_query: "clipboard",
+                trimmed: "clipboard",
+                active_category: Category::Clipboard,
+                index: &empty_idx,
+                max_results: 10,
+            },
+            &mut out,
+        );
+        assert_eq!(out.len(), 2);
+        assert!(out.iter().all(|r| r.inline_control.is_some()));
+
+        out.clear();
+        cb.query(
+            &QueryCtx {
+                raw_query: "clipboard cargo",
+                trimmed: "clipboard cargo",
+                active_category: Category::Clipboard,
+                index: &empty_idx,
+                max_results: 10,
+            },
+            &mut out,
+        );
+        assert_eq!(out.len(), 1);
+        assert!(out[0].title.contains("cargo"));
     }
 }

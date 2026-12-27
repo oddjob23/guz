@@ -98,6 +98,10 @@ impl LumaApp {
         let frecency = FrecencyStore::load_default();
         let icons = IconLoader::new(Some(hwnd));
         let plugins = PluginManager::new(&config, monitor_profiles.clone(), hwnd.0 as isize, probe_only_monitor);
+        if !probe_only_monitor {
+            // Seed current Windows clipboard on startup (still respects password-manager exclusions).
+            plugins.on_clipboard_changed(hwnd);
+        }
 
         let hotkey_label = match host.hotkey_mut().register_spec(&config.hotkey) {
             HotkeyRegistration::Primary => config.hotkey.clone(),
@@ -730,6 +734,9 @@ impl WindowCallbacks for LumaApp {
                 self.state.active_category = cat;
                 if cat == Category::Monitor {
                     self.set_mode(UiMode::MonitorControl);
+                } else if cat == Category::Clipboard {
+                    self.set_mode(UiMode::Clipboard);
+                    self.recompute_results();
                 } else if cat == Category::All && self.state.query.trim().is_empty() {
                     self.state.results.clear();
                     self.state.total_matches = 0;
@@ -865,6 +872,9 @@ impl WindowCallbacks for LumaApp {
             self.state.active_category = cat;
             if cat == Category::Monitor {
                 self.set_mode(UiMode::MonitorControl);
+            } else if cat == Category::Clipboard {
+                self.set_mode(UiMode::Clipboard);
+                self.recompute_results();
             } else {
                 self.set_mode(UiMode::Search);
                 self.recompute_results();
@@ -1009,6 +1019,9 @@ impl WindowCallbacks for LumaApp {
                     self.state.active_category = cat;
                     if cat == Category::Monitor {
                         self.set_mode(UiMode::MonitorControl);
+                    } else if cat == Category::Clipboard {
+                        self.set_mode(UiMode::Clipboard);
+                        self.recompute_results();
                     } else {
                         self.set_mode(UiMode::Search);
                         self.recompute_results();
@@ -1093,7 +1106,12 @@ pub(crate) fn resolve_mode_for_query(
     if trimmed.eq_ignore_ascii_case("monitor") || trimmed.eq_ignore_ascii_case("dell") {
         return (UiMode::MonitorControl, active_category);
     }
-    if trimmed.eq_ignore_ascii_case("cb") || trimmed.to_ascii_lowercase().starts_with("cb ") {
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(lower.as_str(), "clipboard" | "clip" | "cb")
+        || lower.starts_with("clipboard ")
+        || lower.starts_with("clip ")
+        || lower.starts_with("cb ")
+    {
         return (UiMode::Clipboard, Category::Clipboard);
     }
     if trimmed.is_empty() {
@@ -1334,6 +1352,18 @@ mod tests {
         assert_eq!(
             resolve_mode_for_query(">settings", Category::All, UiMode::Search, true),
             (UiMode::Settings, Category::All)
+        );
+        assert_eq!(
+            resolve_mode_for_query("clipboard", Category::All, UiMode::Search, true),
+            (UiMode::Clipboard, Category::Clipboard)
+        );
+        assert_eq!(
+            resolve_mode_for_query("clip rust", Category::All, UiMode::Search, true),
+            (UiMode::Clipboard, Category::Clipboard)
+        );
+        assert_eq!(
+            resolve_mode_for_query("", Category::Clipboard, UiMode::Clipboard, true),
+            (UiMode::Compact, Category::All)
         );
     }
 }

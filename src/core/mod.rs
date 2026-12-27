@@ -21,12 +21,13 @@ pub enum Category {
 }
 
 impl Category {
-    pub const PILLS: [Category; 6] = [
+    pub const PILLS: [Category; 7] = [
         Category::All,
         Category::Apps,
         Category::Files,
         Category::Calc,
         Category::Monitor,
+        Category::Clipboard,
         Category::System,
     ];
 
@@ -38,7 +39,7 @@ impl Category {
             Category::Calc => "Calc",
             Category::Monitor => "Monitor",
             Category::System => "System",
-            Category::Clipboard => "Clipboard",
+            Category::Clipboard => "Clip",
         }
     }
 }
