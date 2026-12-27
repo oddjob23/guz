@@ -149,7 +149,7 @@ impl DirWatcher {
         let stop_raw = stop_handle.0 as isize;
 
         let handle = thread::Builder::new()
-            .name("luma-dir-watcher".to_string())
+            .name("guz-dir-watcher".to_string())
             .spawn(move || {
                 let stop = HANDLE(stop_raw as *mut c_void);
                 run_watcher(dirs, stop, debounce, on_change);

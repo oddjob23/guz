@@ -344,10 +344,10 @@ impl D2DSurface {
         &self.dc
     }
 
-    pub fn end_draw_and_present(&self, _sync_interval: u32) -> Result<()> {
+    pub fn end_draw_and_present(&self, sync_interval: u32) -> Result<()> {
         unsafe {
             self.dc.EndDraw(None, None)?;
-            self.swap_chain.Present(0, DXGI_PRESENT(0)).ok()?;
+            self.swap_chain.Present(sync_interval, DXGI_PRESENT(0)).ok()?;
             self.dcomp_device.Commit()?;
         }
         Ok(())

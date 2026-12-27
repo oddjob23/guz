@@ -1,4 +1,4 @@
-//! Frozen shared contracts for Luma subsystems.
+//! Frozen shared contracts for Guz subsystems.
 //!
 //! Keep this module lean, allocation-conscious, and free of heavy dependencies so
 //! window, renderer, indexer, and plugin crates/modules compile in parallel.
@@ -171,7 +171,7 @@ pub enum ExecOutcome {
     SwitchMode(UiMode),
 }
 
-/// Single searchable row rendered in Luma.
+/// Single searchable row rendered in Guz.
 #[derive(Debug, Clone)]
 pub struct ResultItem {
     pub id: String,
@@ -197,7 +197,7 @@ pub struct QueryCtx<'a> {
     pub max_results: usize,
 }
 
-/// Static zero-overhead plugin trait compiled directly into Luma.
+/// Static zero-overhead plugin trait compiled directly into Guz.
 pub trait LauncherPlugin: Send + Sync {
     fn id(&self) -> &'static str;
     fn name(&self) -> &'static str;

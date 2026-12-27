@@ -40,10 +40,10 @@ use windows::Win32::Graphics::Gdi::{
 const EDD_GET_DEVICE_INTERFACE_NAME: u32 = 0x0000_0001;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetWindow,
-    GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, PostMessageW,
-    SET_WINDOW_POS_FLAGS, SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos,
-    ShowWindow, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetWindow,
+    GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    PostMessageW, SET_WINDOW_POS_FLAGS, SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SetWindowPos, ShowWindow, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_THICKFRAME,
 };
 use windows::core::{BOOL, PCWSTR};
 
@@ -282,7 +282,7 @@ impl DellMonitorPlugin {
         let notify_hwnd = Arc::clone(&self.notify_hwnd);
         let probe_only = self.probe_only;
         *slot = thread::Builder::new()
-            .name("luma-ddc-worker".to_string())
+            .name("guz-ddc-worker".to_string())
             .spawn(move || {
                 ddc_worker_loop(
                     profiles,
@@ -491,7 +491,7 @@ impl LauncherPlugin for DellMonitorPlugin {
         if s.connected {
             Some(format!("{} · {}%", s.model_name, s.brightness))
         } else {
-            Some(s.model_name)
+            None
         }
     }
 
@@ -1017,6 +1017,7 @@ fn ddc_worker_loop(
         let Some(mon) = discover_target_monitor(&profiles) else {
             if let Ok(mut s) = snapshot.lock() {
                 s.connected = false;
+                s.model_name = "External Display".to_string();
                 s.pending_input = None;
                 s.pending_preset = None;
                 s.status_text = "No DDC/CI monitor detected".to_string();
@@ -1031,14 +1032,15 @@ fn ddc_worker_loop(
                 if mon.pnp_id.eq_ignore_ascii_case("DEL436F") {
                     MonitorProfileConfig::dell_u3225qe()
                 } else {
+                    // Use standard MCCS fallback only; never push Dell-specific VCP codes to other displays.
                     MonitorProfileConfig {
                         pnp_id: mon.pnp_id.clone(),
                         vendor: String::new(),
                         model: mon.friendly_name.clone(),
                         verified_firmware_c9: Vec::new(),
                         quirks: Default::default(),
-                        inputs: MonitorProfileConfig::dell_u3225qe().inputs,
-                        presets: MonitorProfileConfig::dell_u3225qe().presets,
+                        inputs: Vec::new(),
+                        presets: Vec::new(),
                         allow_experimental_kvm: false,
                         allow_experimental_pbp: false,
                     }
@@ -1576,11 +1578,20 @@ fn post_monitor_state(hwnd_raw: isize) {
 
 struct TileEnumState {
     self_pid: u32,
+    target_hmon_raw: isize,
     max_count: usize,
     windows: Vec<HWND>,
 }
 
 fn apply_easy_arrange_layout(layout: &LayoutOption) {
+    let fg = unsafe { GetForegroundWindow() };
+    let target_hmon = unsafe {
+        if !fg.0.is_null() {
+            MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST)
+        } else {
+            MonitorFromWindow(HWND(std::ptr::null_mut()), MONITOR_DEFAULTTOPRIMARY)
+        }
+    };
     let work = active_monitor_work_area();
     let work_w = work.right - work.left;
     let work_h = work.bottom - work.top;
@@ -1591,6 +1602,7 @@ fn apply_easy_arrange_layout(layout: &LayoutOption) {
     let self_pid = unsafe { GetCurrentProcessId() };
     let mut state = TileEnumState {
         self_pid,
+        target_hmon_raw: target_hmon.0 as isize,
         max_count: layout.panes.len(),
         windows: Vec::new(),
     };
@@ -1684,7 +1696,15 @@ unsafe extern "system" fn enum_tileable_windows_proc(hwnd: HWND, lparam: LPARAM)
         if state.windows.len() >= state.max_count {
             return BOOL(0);
         }
-        if !IsWindowVisible(hwnd).as_bool() {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        if (style & WS_THICKFRAME.0) == 0 {
+            return BOOL(1);
+        }
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if hmon.0 as isize != state.target_hmon_raw {
             return BOOL(1);
         }
         let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
@@ -1759,8 +1779,8 @@ mod tests {
 
     #[test]
     fn extracts_edid_pnp_id() {
-        let id = r"\\?\DISPLAY#DEL436F#5&360baa04&0&UID264#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        let id = r"\\?\DISPLAY#DEL436F#5&1234abcd&0&UID264#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
         assert_eq!(extract_pnp_id(id), "DEL436F");
-        assert_eq!(extract_pnp_id(r"MONITOR\DEL436F\5&360BAA04&0&UID264"), "DEL436F");
+        assert_eq!(extract_pnp_id(r"MONITOR\DEL436F\5&1234ABCD&0&UID264"), "DEL436F");
     }
 }

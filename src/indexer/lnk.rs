@@ -140,6 +140,13 @@ pub fn is_zero_filled_or_empty(path: &Path) -> io::Result<bool> {
 /// flagged as `ShortcutStatus::CorruptedZeroFill` without stalling or failing
 /// inside Shell COM.
 pub fn resolve_lnk(path: &Path) -> ShortcutStatus {
+    resolve_lnk_with(path, None)
+}
+
+fn resolve_lnk_with(
+    path: &Path,
+    reused: Option<&(IShellLinkW, IPersistFile)>,
+) -> ShortcutStatus {
     let stem = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -154,17 +161,22 @@ pub fn resolve_lnk(path: &Path) -> ShortcutStatus {
         Err(_) => return ShortcutStatus::Failed,
     }
 
-    let _com = ComGuard::init_sta();
-
-    let shell_link: IShellLinkW =
-        match unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) } {
-            Ok(link) => link,
+    let owned_pair;
+    let (shell_link, persist): (&IShellLinkW, &IPersistFile) = if let Some((l, p)) = reused {
+        (l, p)
+    } else {
+        let _com = ComGuard::init_sta();
+        let shell_link: IShellLinkW =
+            match unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) } {
+                Ok(link) => link,
+                Err(_) => return ShortcutStatus::Failed,
+            };
+        let persist: IPersistFile = match shell_link.cast() {
+            Ok(pf) => pf,
             Err(_) => return ShortcutStatus::Failed,
         };
-
-    let persist: IPersistFile = match shell_link.cast() {
-        Ok(pf) => pf,
-        Err(_) => return ShortcutStatus::Failed,
+        owned_pair = (shell_link, persist);
+        (&owned_pair.0, &owned_pair.1)
     };
 
     let wide_path = to_wide(&path.to_string_lossy());
@@ -172,9 +184,9 @@ pub fn resolve_lnk(path: &Path) -> ShortcutStatus {
         return ShortcutStatus::Failed;
     }
 
-    let mut raw_target = read_link_path(&shell_link, 0);
+    let mut raw_target = read_link_path(shell_link, 0);
     if raw_target.is_empty() {
-        raw_target = read_link_path(&shell_link, SLGP_RAWPATH.0 as u32);
+        raw_target = read_link_path(shell_link, SLGP_RAWPATH.0 as u32);
     }
 
     let target = clean_target_path(&expand_env_vars(&raw_target));
@@ -186,15 +198,15 @@ pub fn resolve_lnk(path: &Path) -> ShortcutStatus {
         return ShortcutStatus::Ignored;
     }
 
-    let args = read_link_buf(&shell_link, LinkField::Args)
+    let args = read_link_buf(shell_link, LinkField::Args)
         .filter(|s| !s.is_empty());
-    let working_dir = read_link_buf(&shell_link, LinkField::WorkingDir)
+    let working_dir = read_link_buf(shell_link, LinkField::WorkingDir)
         .map(|s| expand_env_vars(&s))
         .filter(|s| !s.is_empty());
-    let icon_path = read_link_icon_path(&shell_link)
+    let icon_path = read_link_icon_path(shell_link)
         .map(|s| clean_target_path(&expand_env_vars(&s)))
         .filter(|s| !s.is_empty() && Path::new(s).is_file());
-    let description = read_link_buf(&shell_link, LinkField::Description)
+    let description = read_link_buf(shell_link, LinkField::Description)
         .filter(|s| !s.is_empty());
 
     ShortcutStatus::Valid(ResolvedShortcut {
@@ -295,11 +307,14 @@ fn known_folder_path(folder_id: *const windows::core::GUID) -> Option<PathBuf> {
 /// Scans Start Menu `.lnk` shortcuts, counting any zero-filled corrupted files.
 pub fn scan_start_menu(broken_out: &mut usize) -> Vec<AppEntry> {
     let _com = ComGuard::init_sta();
+    let reused = unsafe { CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER) }
+        .ok()
+        .and_then(|link| link.cast::<IPersistFile>().ok().map(|pf| (link, pf)));
     let dirs = start_menu_dirs();
     let mut entries = Vec::new();
 
     for root in dirs {
-        walk_lnk_dir(&root, 0, &mut entries, broken_out);
+        walk_lnk_dir(&root, 0, &reused, &mut entries, broken_out);
         if entries.len() >= MAX_START_MENU_ITEMS {
             break;
         }
@@ -308,7 +323,13 @@ pub fn scan_start_menu(broken_out: &mut usize) -> Vec<AppEntry> {
     entries
 }
 
-fn walk_lnk_dir(dir: &Path, depth: usize, out: &mut Vec<AppEntry>, broken_out: &mut usize) {
+fn walk_lnk_dir(
+    dir: &Path,
+    depth: usize,
+    reused: &Option<(IShellLinkW, IPersistFile)>,
+    out: &mut Vec<AppEntry>,
+    broken_out: &mut usize,
+) {
     if depth > MAX_SHORTCUT_SCAN_DEPTH || out.len() >= MAX_START_MENU_ITEMS {
         return;
     }
@@ -326,7 +347,7 @@ fn walk_lnk_dir(dir: &Path, depth: usize, out: &mut Vec<AppEntry>, broken_out: &
             continue;
         };
         if file_type.is_dir() {
-            walk_lnk_dir(&path, depth + 1, out, broken_out);
+            walk_lnk_dir(&path, depth + 1, reused, out, broken_out);
             continue;
         }
         let is_lnk = path
@@ -348,7 +369,7 @@ fn walk_lnk_dir(dir: &Path, depth: usize, out: &mut Vec<AppEntry>, broken_out: &
         }
 
         let modified = item.metadata().ok().and_then(|m| m.modified().ok());
-        match resolve_lnk(&path) {
+        match resolve_lnk_with(&path, reused.as_ref()) {
             ShortcutStatus::Valid(rs) => {
                 // Skip shortcuts targeting missing local files so dead entries don't pollute search
                 // (network paths are left untouched without blocking stat checks).

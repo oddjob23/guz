@@ -122,7 +122,7 @@ impl FilesPlugin {
         let notify_hwnd = Arc::clone(&self.notify_hwnd);
 
         std::thread::Builder::new()
-            .name("luma-files-scan".to_string())
+            .name("guz-files-scan".to_string())
             .spawn(move || {
                 let entries = scan_roots(&roots);
                 if let Ok(mut guard) = index.write() {
@@ -192,7 +192,7 @@ impl LauncherPlugin for FilesPlugin {
                 640
             } else if entry.name_lower.contains(&q) {
                 520
-            } else if entry.path.to_ascii_lowercase().contains(&q) {
+            } else if contains_ascii_icase(&entry.path, &q) {
                 380
             } else {
                 continue;
@@ -308,60 +308,69 @@ impl LauncherPlugin for FilesPlugin {
     }
 }
 
-fn scan_roots(roots: &[PathBuf]) -> Vec<FileEntry> {
-    let mut out = Vec::with_capacity(512);
-    for root in roots {
-        if out.len() >= MAX_INDEXED_FILES {
-            break;
-        }
-        walk_dir(root, 0, &mut out);
+fn contains_ascii_icase(haystack: &str, needle_lower: &str) -> bool {
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
     }
-    out
+    haystack
+        .as_bytes()
+        .windows(n.len())
+        .any(|w| w.eq_ignore_ascii_case(n))
 }
 
-fn walk_dir(dir: &Path, depth: usize, out: &mut Vec<FileEntry>) {
-    if depth > MAX_DEPTH || out.len() >= MAX_INDEXED_FILES {
-        return;
+fn scan_roots(roots: &[PathBuf]) -> Vec<FileEntry> {
+    let mut out = Vec::with_capacity(512);
+    let mut queue = std::collections::VecDeque::new();
+    for root in roots {
+        queue.push_back((root.clone(), 0usize));
     }
-    let Ok(rd) = fs::read_dir(dir) else {
-        return;
-    };
-    for item in rd.flatten() {
-        if out.len() >= MAX_INDEXED_FILES {
-            break;
+    while let Some((dir, depth)) = queue.pop_front() {
+        if out.len() >= MAX_INDEXED_FILES || depth > MAX_DEPTH {
+            continue;
         }
-        let Ok(ft) = item.file_type() else {
+        let Ok(rd) = fs::read_dir(&dir) else {
             continue;
         };
-        let path = item.path();
-        if ft.is_dir() {
-            let dir_name = item.file_name().to_string_lossy().to_ascii_lowercase();
-            if IGNORED_DIRS.contains(&dir_name.as_str()) {
-                continue;
+        let parent = dir.to_string_lossy().into_owned();
+        for item in rd.flatten() {
+            if out.len() >= MAX_INDEXED_FILES {
+                break;
             }
-            walk_dir(&path, depth + 1, out);
-        } else if ft.is_file() {
-            let Ok(meta) = item.metadata() else {
+            let Ok(ft) = item.file_type() else {
                 continue;
             };
-            let name = item.file_name().to_string_lossy().into_owned();
-            let name_lower = name.to_ascii_lowercase();
-            let ext = path
-                .extension()
-                .map(|e| e.to_string_lossy().to_ascii_lowercase())
-                .unwrap_or_default();
-            let parent = dir.to_string_lossy().into_owned();
-            out.push(FileEntry {
-                name,
-                name_lower,
-                path: path.to_string_lossy().into_owned(),
-                parent,
-                ext,
-                size: meta.len(),
-                modified: meta.modified().ok(),
-            });
+            let path = item.path();
+            if ft.is_dir() {
+                if depth < MAX_DEPTH {
+                    let dir_name = item.file_name().to_string_lossy().to_ascii_lowercase();
+                    if !IGNORED_DIRS.contains(&dir_name.as_str()) {
+                        queue.push_back((path, depth + 1));
+                    }
+                }
+            } else if ft.is_file() {
+                let Ok(meta) = item.metadata() else {
+                    continue;
+                };
+                let name = item.file_name().to_string_lossy().into_owned();
+                let name_lower = name.to_ascii_lowercase();
+                let ext = path
+                    .extension()
+                    .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                    .unwrap_or_default();
+                out.push(FileEntry {
+                    name,
+                    name_lower,
+                    path: path.to_string_lossy().into_owned(),
+                    parent: parent.clone(),
+                    ext,
+                    size: meta.len(),
+                    modified: meta.modified().ok(),
+                });
+            }
         }
     }
+    out
 }
 
 fn is_text_extension(ext: &str) -> bool {
@@ -410,6 +419,14 @@ fn read_text_preview(
     modified_label: &str,
 ) -> Option<InlineControl> {
     if entry.size > MAX_PREVIEW_BYTES || !is_text_extension(&entry.ext) {
+        return None;
+    }
+    // Avoid blocking on OneDrive Files On-Demand / cloud placeholders (OFFLINE | RECALL_ON_DATA_ACCESS).
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
+    const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+    let attrs = fs::metadata(&entry.path).ok()?.file_attributes();
+    if (attrs & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)) != 0 {
         return None;
     }
     let mut file = File::open(&entry.path).ok()?;

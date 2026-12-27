@@ -1,4 +1,4 @@
-//! Zero-overhead static plugin registry & router for Luma.
+//! Zero-overhead static plugin registry & router for Guz.
 
 #![allow(dead_code)]
 
@@ -84,6 +84,10 @@ impl PluginManager {
         if id == "monitor" && enabled {
             self.monitor.ensure_worker_started();
             self.monitor.refresh();
+        }
+        #[cfg(feature = "plugin-clipboard")]
+        if id == "clipboard" && !enabled {
+            self.clipboard.clear();
         }
     }
 
@@ -215,42 +219,56 @@ impl PluginManager {
     pub fn set_brightness(&self, v: i32) {
         let _ = v;
         #[cfg(feature = "plugin-monitor")]
-        self.monitor.set_brightness(v);
+        if self.enabled.monitor {
+            self.monitor.set_brightness(v);
+        }
     }
 
     pub fn set_contrast(&self, v: i32) {
         let _ = v;
         #[cfg(feature = "plugin-monitor")]
-        self.monitor.set_contrast(v);
+        if self.enabled.monitor {
+            self.monitor.set_contrast(v);
+        }
     }
 
     pub fn set_volume(&self, v: i32) {
         let _ = v;
         #[cfg(feature = "plugin-monitor")]
-        self.monitor.set_volume(v);
+        if self.enabled.monitor {
+            self.monitor.set_volume(v);
+        }
     }
 
     pub fn set_input(&self, idx: usize) {
         let _ = idx;
         #[cfg(feature = "plugin-monitor")]
-        self.monitor.set_input(idx);
+        if self.enabled.monitor {
+            self.monitor.set_input(idx);
+        }
     }
 
     pub fn set_preset(&self, idx: usize) {
         let _ = idx;
         #[cfg(feature = "plugin-monitor")]
-        self.monitor.set_preset(idx);
+        if self.enabled.monitor {
+            self.monitor.set_preset(idx);
+        }
     }
 
     pub fn apply_layout(&self, idx: usize) {
         let _ = idx;
         #[cfg(feature = "plugin-monitor")]
-        self.monitor.apply_layout(idx);
+        if self.enabled.monitor {
+            self.monitor.apply_layout(idx);
+        }
     }
 
     pub fn refresh_monitor(&self) {
         #[cfg(feature = "plugin-monitor")]
-        self.monitor.refresh();
+        if self.enabled.monitor {
+            self.monitor.refresh();
+        }
     }
 
     pub fn refresh_files(&self) {

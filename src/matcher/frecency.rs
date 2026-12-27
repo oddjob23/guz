@@ -6,7 +6,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const HEADER_MAGIC: &str = "LUMA_FRECENCY_V1";
+const HEADER_MAGIC: &str = "GUZ_FRECENCY_V1";
 const MAX_FRECENCY_ENTRIES: usize = 4_096;
 
 /// Per-item launch statistics used to compute time-decayed ranking boosts.
@@ -17,7 +17,7 @@ pub struct FrecencyEntry {
     pub score_ema: f32,
 }
 
-/// Compact frecency store persisted at `%LocalAppData%\luma\frecency.dat`.
+/// Compact frecency store persisted at `%LocalAppData%\guz\frecency.dat`.
 #[derive(Debug, Clone, Default)]
 pub struct FrecencyStore {
     entries: HashMap<String, FrecencyEntry>,
@@ -31,12 +31,12 @@ impl FrecencyStore {
         Self::default()
     }
 
-    /// Returns `%LocalAppData%\luma\frecency.dat` when `LOCALAPPDATA` is available.
+    /// Returns `%LocalAppData%\guz\frecency.dat` when `LOCALAPPDATA` is available.
     pub fn default_path() -> Option<PathBuf> {
-        crate::indexer::luma_data_dir().map(|dir| dir.join("frecency.dat"))
+        crate::indexer::guz_data_dir().map(|dir| dir.join("frecency.dat"))
     }
 
-    /// Loads frecency data from the default `%LocalAppData%\luma\frecency.dat` path.
+    /// Loads frecency data from the default `%LocalAppData%\guz\frecency.dat` path.
     pub fn load_default() -> Self {
         match Self::default_path() {
             Some(path) => Self::load(path),

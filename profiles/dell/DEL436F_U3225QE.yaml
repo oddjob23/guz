@@ -1,5 +1,5 @@
 # Community-verified DDC/CI hardware profile for Dell UltraSharp U3225QE
-# Strictly read-only audit conducted on Windows 11 (2026-12-27); zero SetVCPFeature writes performed.
+# Strictly read-only audit conducted on Windows 11; zero SetVCPFeature writes performed.
 # See CONTRIBUTING.md for safe read-only profiling and OSD diff-mapping guidelines.
 
 schema_version: 1
@@ -131,7 +131,7 @@ features:
     mccs_version: { code: "0xDF", access: ro, verified: read, observed_hex: "0x0201" }
 
   # Experimental codes: blocked from automatic writes by default.
-  # Verify via read-only OSD diff before opting in through %AppData%\luma\monitor_profiles.toml.
+  # Verify via read-only OSD diff before opting in through %AppData%\guz\monitor_profiles.toml.
   experimental:
     als:
       code: "0x66"

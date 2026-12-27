@@ -112,6 +112,7 @@ impl HitLayout {
 /// Top-level renderer owning Direct2D, DirectWrite, DirectComposition, icon atlas, and springs.
 pub struct Renderer {
     surface: D2DSurface,
+    hwnd: HWND,
     formats: TextFormats,
     atlas: IconAtlas,
     pub anim: AnimationState,
@@ -151,6 +152,7 @@ impl Renderer {
 
         Ok(Self {
             surface,
+            hwnd,
             formats,
             atlas: IconAtlas::new(),
             anim,
@@ -202,6 +204,11 @@ impl Renderer {
         if hz.is_finite() && hz >= 30.0 {
             self.target_hz = hz;
         }
+    }
+
+    #[inline]
+    pub fn has_icon(&self, key: &str) -> bool {
+        self.atlas.contains(key)
     }
 
     pub fn upload_icon(&mut self, key: &str, w: u32, h: u32, premul_bgra: &[u8]) -> bool {
@@ -259,7 +266,7 @@ impl Renderer {
     ) -> bool {
         self.surface.wait_for_frame_latency(16);
         self.sparkline_scratch.copy_from_slice(sparkline);
-        self.render_internal(state, perf, hit_layout, 0)
+        self.render_internal(state, perf, hit_layout, 1)
     }
 
     /// Draws and presents a full synthetic frame (including Perf HUD) for `--perf-smoke`.
@@ -440,7 +447,24 @@ impl Renderer {
             );
         }
 
-        let _ = self.surface.end_draw_and_present(sync_interval);
+        if let Err(err) = self.surface.end_draw_and_present(sync_interval) {
+            let hr = err.code().0 as u32;
+            const D2DERR_RECREATE_TARGET: u32 = 0x8899_000C;
+            const DXGI_ERROR_DEVICE_REMOVED: u32 = 0x887A_0005;
+            const DXGI_ERROR_DEVICE_RESET: u32 = 0x887A_0007;
+            if matches!(
+                hr,
+                D2DERR_RECREATE_TARGET | DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET
+            ) {
+                let w = self.surface.width_px();
+                let h = self.surface.height_px();
+                let scale = self.surface.dpi_scale();
+                if let Ok(rebuilt) = D2DSurface::new(self.hwnd, w, h, scale) {
+                    self.atlas = IconAtlas::new();
+                    self.surface = rebuilt;
+                }
+            }
+        }
         animating
     }
 }

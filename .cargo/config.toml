@@ -3,6 +3,8 @@ target = "x86_64-pc-windows-msvc"
 
 [target.x86_64-pc-windows-msvc]
 rustflags = [
+    "-C", "target-feature=+crt-static",
     "-C", "link-arg=/OPT:REF",
     "-C", "link-arg=/OPT:ICF",
+    "-C", "link-arg=/DEBUG:NONE",
 ]

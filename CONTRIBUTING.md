@@ -1,6 +1,6 @@
-# Contributing to Luma
+# Contributing to Guz
 
-Thanks for helping keep Luma fast, tiny, safe, and native on Windows 11.
+Thanks for helping keep Guz fast, tiny, safe, and native on Windows 11.
 
 This guide covers code conventions, feature-flag discipline, Day-0 performance budgets, license hygiene, and how to safely contribute a community monitor profile.
 
@@ -22,7 +22,7 @@ Keep unit tests deterministic and strictly free of side-effects on connected mon
 
 ## Rust Code Conventions
 
-Luma is architected for minimal footprint and zero idle CPU:
+Guz is architected for minimal footprint and zero idle CPU:
 
 1. **No async runtime:** Do not introduce `tokio` or other async executors. Use OS threads, `mpsc`/condvars, and the blocking `GetMessageW` event loop when idle.
 2. **Avoid heavy crate bloat:** Do not pull in `image`, `serde_json`, `rusqlite`, or legacy `winapi`. Prefer lightweight, purpose-built crates and direct `windows` bindings.
@@ -57,7 +57,7 @@ Every PR is evaluated against [`PERF_BUDGETS.md`](./PERF_BUDGETS.md):
 
 | Metric | Target | Hard Ceiling |
 | :--- | :---: | :---: |
-| Stripped release `luma.exe` size | <= 1.1 MB | <= 1.5 MB |
+| Stripped release `guz.exe` size | <= 1.1 MB | <= 1.5 MB |
 | Idle resident RAM (Working Set / Private) | <= 14 MB / <= 10 MB | <= 20 MB WS |
 | Idle CPU (hidden or settled) | 0.00% | <= 0.05% |
 | Cold wake (`Alt+Space` → first frame) | <= 12 ms | <= 20 ms |
@@ -76,7 +76,7 @@ Include the printed size/section breakdown and smoke telemetry summary in your P
 
 ## License Hygiene (MIT)
 
-Luma is licensed under the [MIT License](./LICENSE). By contributing, you agree that your contributions are released under the MIT License.
+Guz is licensed under the [MIT License](./LICENSE). By contributing, you agree that your contributions are released under the MIT License.
 
 - **Do not copy GPL-2.0+ or other copyleft code** into this repository. In particular, do **not** copy source code, capability parsers, or feature tables from `rockowitz/ddcutil` (GPL-2.0+). Studying public VESA MCCS specifications and documenting behavior observed directly on your own hardware is welcome.
 - Cite clean-room references or MIT/Apache-2.0/public specifications when adding protocol notes.
@@ -121,7 +121,7 @@ Never guess writes when discovering a monitor's VCP map. Follow this strictly **
 ### Why Reset & Unverified `0xE0..0xFF` Writes Must Stay Blocked
 
 - **Factory/reset and momentary codes (`0x04`, `0x05`, `0x06`, `0x08`, `0x0A`, `0xB0`):** These codes trigger factory resets, luminance/color resets, geometry resets, or momentary scaler commands. Probing or writing them blindly can wipe user calibration or disrupt the active display session.
-- **Unverified vendor-specific codes (`0xE0..0xFF`):** Vendor ranges vary across scaler chips and firmware revisions. Undocumented writes in `0xE0..0xFF` can alter factory calibration LUTs, service menus, OSD lock states, or USB standby behavior. Profiles must list these as read-only or `experimental: true` — runtime writes stay disabled unless a user explicitly opts in via `%AppData%\luma\monitor_profiles.toml` (e.g., `allow_experimental_kvm = true` or `allow_experimental_pbp = true`).
+- **Unverified vendor-specific codes (`0xE0..0xFF`):** Vendor ranges vary across scaler chips and firmware revisions. Undocumented writes in `0xE0..0xFF` can alter factory calibration LUTs, service menus, OSD lock states, or USB standby behavior. Profiles must list these as read-only or `experimental: true` — runtime writes stay disabled unless a user explicitly opts in via `%AppData%\guz\monitor_profiles.toml` (e.g., `allow_experimental_kvm = true` or `allow_experimental_pbp = true`).
 - **Firmware flashing is permanently out of scope.** Do not propose or implement monitor firmware flashing; leave updates to the vendor's official signed updater.
 
 ### Common Quirks to Watch For and Document

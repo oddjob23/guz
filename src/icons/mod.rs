@@ -1,5 +1,5 @@
 //! Background Shell icon extraction (`64x64` top-down premultiplied BGRA)
-//! backed by `%LocalAppData%\luma\icons.cache`.
+//! backed by `%LocalAppData%\guz\icons.cache`.
 
 pub mod disk_cache;
 
@@ -76,7 +76,7 @@ impl IconLoader {
 
         let shared_bg = Arc::clone(&shared);
         let worker = thread::Builder::new()
-            .name("luma-icon-loader".to_string())
+            .name("guz-icon-loader".to_string())
             .spawn(move || {
                 run_worker(shared_bg, ready_tx, notify_raw);
             })

@@ -24,7 +24,7 @@ use crate::core::{AppEntry, AppKind, IndexSnapshot, SharedIndex, WM_APP_INDEX_RE
 use self::path_bins::PathScanConfig;
 use self::watcher::{DEFAULT_DEBOUNCE, DirWatcher};
 
-/// Runtime configuration for Luma's background application indexer.
+/// Runtime configuration for Guz's background application indexer.
 #[derive(Debug, Clone, Default)]
 pub struct IndexerConfig {
     pub path_bins: PathScanConfig,
@@ -66,7 +66,7 @@ impl Indexer {
         let shared_bg = Arc::clone(&shared);
         let wake_bg = Arc::clone(&wake);
         let worker = thread::Builder::new()
-            .name("luma-indexer".to_string())
+            .name("guz-indexer".to_string())
             .spawn(move || {
                 let mut generation = 0u64;
                 loop {
@@ -495,9 +495,9 @@ pub fn build_synthetic_index(count: usize) -> IndexSnapshot {
     }
 }
 
-/// Helper returning `%LocalAppData%\luma` for persistent caches/stores.
-pub(crate) fn luma_data_dir() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("luma"))
+/// Helper returning `%LocalAppData%\guz` for persistent caches/stores.
+pub(crate) fn guz_data_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("guz"))
 }
 
 #[cfg(test)]

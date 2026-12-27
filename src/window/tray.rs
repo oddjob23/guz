@@ -39,7 +39,7 @@ pub struct TrayIcon {
     hwnd: HWND,
     icon: HICON,
     owns_icon: bool,
-    added: bool,
+    added: std::cell::Cell<bool>,
 }
 
 impl TrayIcon {
@@ -63,12 +63,26 @@ impl TrayIcon {
             hwnd,
             icon,
             owns_icon,
-            added,
+            added: std::cell::Cell::new(added),
         }
     }
 
+    /// Re-adds the tray icon (e.g. after Explorer restarts and broadcasts `TaskbarCreated`).
+    pub fn recreate(&self, tooltip: &str) {
+        let mut data = NOTIFYICONDATAW::default();
+        data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        data.hWnd = self.hwnd;
+        data.uID = TRAY_ICON_ID;
+        data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        data.uCallbackMessage = WM_APP_TRAY_ICON;
+        data.hIcon = self.icon;
+        write_utf16_trunc(&mut data.szTip, tooltip);
+        self.added
+            .set(unsafe { Shell_NotifyIconW(NIM_ADD, &data).as_bool() });
+    }
+
     pub fn set_tooltip(&self, tooltip: &str) {
-        if !self.added {
+        if !self.added.get() {
             return;
         }
         let mut data = NOTIFYICONDATAW::default();
@@ -93,7 +107,7 @@ impl TrayIcon {
     }
 
     fn show_balloon_with_flags(&self, title: &str, text: &str, flags: NOTIFY_ICON_INFOTIP_FLAGS) {
-        if !self.added {
+        if !self.added.get() {
             return;
         }
         let mut data = NOTIFYICONDATAW::default();
@@ -114,7 +128,7 @@ impl TrayIcon {
     pub fn show_context_menu(&self, manual_paused: bool) -> Option<TrayAction> {
         let menu = unsafe { CreatePopupMenu().ok()? };
         unsafe {
-            let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN, w!("Open Luma"));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN, w!("Open Guz"));
             let pause_label = if manual_paused {
                 w!("Resume Hotkey (Game Mode ON)")
             } else {
@@ -159,7 +173,7 @@ impl TrayIcon {
 
 impl Drop for TrayIcon {
     fn drop(&mut self) {
-        if self.added {
+        if self.added.get() {
             let mut data = NOTIFYICONDATAW::default();
             data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
             data.hWnd = self.hwnd;
@@ -167,7 +181,7 @@ impl Drop for TrayIcon {
             unsafe {
                 let _ = Shell_NotifyIconW(NIM_DELETE, &data);
             }
-            self.added = false;
+            self.added.set(false);
         }
         if self.owns_icon && !self.icon.0.is_null() {
             unsafe {

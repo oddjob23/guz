@@ -52,8 +52,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-pub const WINDOW_CLASS_NAME: PCWSTR = w!("LumaLauncherWindow");
-pub const WINDOW_TITLE: PCWSTR = w!("Luma");
+pub const WINDOW_CLASS_NAME: PCWSTR = w!("GuzLauncherWindow");
+pub const WINDOW_TITLE: PCWSTR = w!("Guz");
 pub const DEFAULT_WIDTH_DP: f32 = 680.0;
 
 /// Emitted through `on_app_message` for `Ctrl+1..6` pill jumps (`wparam.0` = 0..5).
@@ -67,7 +67,7 @@ const PERF_HUD_INTERVAL_MS: u32 = 250;
 pub const TIMER_CARET_BLINK: usize = 2;
 /// Posted internally when the caret blink timer toggles visibility.
 pub const WM_APP_CARET_BLINK: u32 = 0x8013;
-/// Emitted through `on_app_message` when `Ctrl+,` requests Luma Settings.
+/// Emitted through `on_app_message` when `Ctrl+,` requests Guz Settings.
 pub const WM_APP_OPEN_SETTINGS: u32 = 0x8014;
 /// Emitted through `on_app_message` when `Enter` is released (cancels press-and-hold delete).
 pub const WM_APP_ENTER_UP: u32 = 0x8015;
@@ -77,6 +77,10 @@ pub const WM_APP_SHIFT_TAB: u32 = 0x8016;
 pub const WM_APP_FOREGROUND_CHANGED: u32 = 0x8017;
 /// Emitted through `on_app_message` when hotkey guard / Game Mode pause state changes.
 pub const WM_APP_HOTKEY_GUARD_CHANGED: u32 = 0x8018;
+/// Emitted through `on_app_message` when `Space` is pressed inside `UiMode::Settings`.
+pub const WM_APP_SETTINGS_SPACE: u32 = 0x8019;
+/// Emitted through `on_app_message` on `Shift+Enter` (secondary action).
+pub const WM_APP_EXEC_SECONDARY: u32 = 0x801A;
 
 static FOREGROUND_NOTIFY_HWND: AtomicIsize = AtomicIsize::new(0);
 
@@ -102,13 +106,23 @@ unsafe extern "system" fn win_event_proc(
     }
 }
 
-/// Acquires the single-instance mutex (`Local\LumaLauncherSingleInstance`).
-/// If another instance is already running, posts `WM_APP_TOGGLE_OVERLAY` to it and returns `None`.
+/// Acquires the single-instance mutex (`Local\GuzLauncherSingleInstance`).
+/// If another instance is already running, grants foreground rights, posts `WM_APP_TOGGLE_OVERLAY`, and returns `None`.
 pub fn acquire_single_instance() -> Option<HANDLE> {
-    let handle = unsafe { CreateMutexW(None, false, w!("Local\\LumaLauncherSingleInstance")).ok()? };
+    let handle = unsafe { CreateMutexW(None, false, w!("Local\\GuzLauncherSingleInstance")).ok()? };
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         if let Ok(existing) = unsafe { FindWindowW(WINDOW_CLASS_NAME, WINDOW_TITLE) } {
             unsafe {
+                let mut existing_pid: u32 = 0;
+                windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(
+                    existing,
+                    Some(&mut existing_pid),
+                );
+                if existing_pid != 0 {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
+                        existing_pid,
+                    );
+                }
                 let _ = PostMessageW(Some(existing), WM_APP_TOGGLE_OVERLAY, WPARAM(0), LPARAM(0));
             }
         }
@@ -303,6 +317,35 @@ pub fn is_hotkey_manual_paused_hwnd(hwnd: HWND) -> bool {
         .unwrap_or(false)
 }
 
+/// Re-registers the configured global hotkey (e.g. after `Reload Config`).
+pub fn register_hotkey_spec_hwnd(hwnd: HWND, spec: &str) -> HotkeyRegistration {
+    if let Some(state) = unsafe { host_state(hwnd) } {
+        let reg = state.hotkey.borrow_mut().register_spec(spec);
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_APP_FOREGROUND_CHANGED, WPARAM(0), LPARAM(0));
+        }
+        return reg;
+    }
+    HotkeyRegistration::Failed(0)
+}
+
+/// Updates backdrop theme mode and whether `WM_SETTINGCHANGE` follows Windows system theme.
+pub fn set_backdrop_hwnd(hwnd: HWND, is_dark: bool, use_acrylic: bool, follow_system_theme: bool) {
+    if let Some(state) = unsafe { host_state(hwnd) } {
+        state.is_dark.set(is_dark);
+        state.use_acrylic.set(use_acrylic);
+        state.follow_system_theme.set(follow_system_theme);
+        apply_backdrop(hwnd, is_dark, use_acrylic);
+    }
+}
+
+/// Tells `wndproc` whether `UiMode::Settings` is active (routes `Space` to toggle, not search text).
+pub fn set_settings_mode_hwnd(hwnd: HWND, active: bool) {
+    if let Some(state) = unsafe { host_state(hwnd) } {
+        state.settings_mode.set(active);
+    }
+}
+
 /// Application callback interface driven by `WindowHost::run_event_loop`.
 pub trait WindowCallbacks {
     fn hwnd(&self) -> HWND;
@@ -329,12 +372,15 @@ enum PendingEvent {
     OpenTrayMenu,
     HotkeyTriggered,
     ForegroundChanged,
+    TaskbarCreated,
 }
 
 struct HostState {
     dpi_scale: Cell<f32>,
     is_dark: Cell<bool>,
     use_acrylic: Cell<bool>,
+    follow_system_theme: Cell<bool>,
+    settings_mode: Cell<bool>,
     suppress_focus_hide: Cell<bool>,
     prefer_horizontal_adjust: Cell<bool>,
     pause_in_fullscreen: Cell<bool>,
@@ -342,6 +388,7 @@ struct HostState {
     auto_paused: Cell<bool>,
     wake_anim: Cell<bool>,
     quit_requested: Cell<bool>,
+    taskbar_created_msg: u32,
     hotkey: RefCell<HotkeyManager>,
     disabled_apps: RefCell<Vec<String>>,
     input: RefCell<TextInputState>,
@@ -350,10 +397,15 @@ struct HostState {
 
 impl HostState {
     fn new(hwnd: HWND, dpi_scale: f32, is_dark: bool, use_acrylic: bool) -> Self {
+        let taskbar_created_msg = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW(w!("TaskbarCreated"))
+        };
         Self {
             dpi_scale: Cell::new(dpi_scale),
             is_dark: Cell::new(is_dark),
             use_acrylic: Cell::new(use_acrylic),
+            follow_system_theme: Cell::new(true),
+            settings_mode: Cell::new(false),
             suppress_focus_hide: Cell::new(false),
             prefer_horizontal_adjust: Cell::new(false),
             pause_in_fullscreen: Cell::new(true),
@@ -361,6 +413,7 @@ impl HostState {
             auto_paused: Cell::new(false),
             wake_anim: Cell::new(false),
             quit_requested: Cell::new(false),
+            taskbar_created_msg,
             hotkey: RefCell::new(HotkeyManager::new(hwnd)),
             disabled_apps: RefCell::new(Vec::new()),
             input: RefCell::new(TextInputState::new()),
@@ -462,7 +515,7 @@ impl WindowHost {
 
         apply_backdrop(hwnd, is_dark, use_acrylic);
         let clipboard_listener = register_clipboard_listener(hwnd);
-        let tray = Some(TrayIcon::new(hwnd, "Luma"));
+        let tray = Some(TrayIcon::new(hwnd, "Guz"));
 
         Ok(Self {
             hwnd,
@@ -508,13 +561,13 @@ impl WindowHost {
 
         if let Some(tray) = &self.tray {
             let tip = if manual {
-                "Luma — Paused (Game Mode)"
+                "Guz — Paused (Game Mode)"
             } else if auto_reason == Some("excluded_app") {
-                "Luma — Auto-paused (Excluded app)"
+                "Guz — Auto-paused (Excluded app)"
             } else if auto_reason == Some("fullscreen") {
-                "Luma — Auto-paused (Fullscreen)"
+                "Guz — Auto-paused (Fullscreen)"
             } else {
-                "Luma"
+                "Guz"
             };
             tray.set_tooltip(tip);
         }
@@ -688,6 +741,12 @@ impl WindowHost {
                         }
                     }
                     PendingEvent::ForegroundChanged => {
+                        self.sync_hotkey_guard();
+                    }
+                    PendingEvent::TaskbarCreated => {
+                        if let Some(tray) = &self.tray {
+                            tray.recreate("Guz");
+                        }
                         self.sync_hotkey_guard();
                     }
                     PendingEvent::HotkeyTriggered => {
@@ -881,7 +940,7 @@ unsafe extern "system" fn wndproc(
             LRESULT(0)
         }
         WM_SETTINGCHANGE => {
-            if is_immersive_color_set_change(lparam) {
+            if state.follow_system_theme.get() && is_immersive_color_set_change(lparam) {
                 let dark = system_is_dark();
                 if dark != state.is_dark.get() {
                     state.is_dark.set(dark);
@@ -990,10 +1049,23 @@ unsafe extern "system" fn wndproc(
         WM_CHAR => {
             let ctrl = key_down(VK_CONTROL.0);
             let alt = key_down(VK_MENU.0);
+            let ch = (wparam.0 & 0xFFFF) as u16;
+            if state.settings_mode.get() && !ctrl && !alt && ch == b' ' as u16 {
+                state.push(PendingEvent::AppMessage(
+                    WM_APP_SETTINGS_SPACE,
+                    WPARAM(0),
+                    LPARAM(0),
+                ));
+                return LRESULT(0);
+            }
             // Skip plain Ctrl+<key> control codes while keeping AltGr (Ctrl+Alt) printable chars.
             if !(ctrl && !alt) && state.input.borrow_mut().handle_wm_char(wparam) {
                 state.push_query_changed();
             }
+            LRESULT(0)
+        }
+        m if state.taskbar_created_msg != 0 && m == state.taskbar_created_msg => {
+            state.push(PendingEvent::TaskbarCreated);
             LRESULT(0)
         }
         WM_IME_COMPOSITION => {
@@ -1079,16 +1151,23 @@ fn handle_key(hwnd: HWND, state: &HostState, vk: u16, ctrl: bool, shift: bool, a
                 return true;
             }
             VK_C => {
-                if state.input.borrow().has_selection() {
-                    let _ = state.input.borrow().copy_selection_to_clipboard(hwnd);
+                let selected = state.input.borrow().selected_text().map(str::to_owned);
+                if let Some(text) = selected {
+                    let _ = ime::write_clipboard_text(hwnd, &text);
                     return true;
                 }
                 state.push(PendingEvent::Command(WindowCommand::ExecuteCopyPath));
                 return true;
             }
             VK_X => {
-                if state.input.borrow_mut().cut_selection_to_clipboard(hwnd) {
-                    state.push_query_changed();
+                let selected = state.input.borrow().selected_text().map(str::to_owned);
+                if let Some(text) = selected {
+                    if ime::write_clipboard_text(hwnd, &text) {
+                        if state.input.borrow_mut().delete_forward() {
+                            state.push_query_changed();
+                        }
+                    }
+                    return true;
                 }
                 return true;
             }
@@ -1117,8 +1196,10 @@ fn handle_key(hwnd: HWND, state: &HostState, vk: u16, ctrl: bool, shift: bool, a
                 return true;
             }
             VK_V => {
-                if state.input.borrow_mut().paste_from_clipboard(hwnd) {
-                    state.push_query_changed();
+                if let Some(clip) = ime::read_clipboard_text(hwnd) {
+                    if state.input.borrow_mut().insert_str(&clip) {
+                        state.push_query_changed();
+                    }
                 }
                 return true;
             }
@@ -1219,7 +1300,17 @@ fn handle_key(hwnd: HWND, state: &HostState, vk: u16, ctrl: bool, shift: bool, a
             true
         }
         x if x == VK_RETURN.0 => {
-            state.push(PendingEvent::Command(WindowCommand::ExecutePrimary));
+            if ctrl {
+                state.push(PendingEvent::Command(WindowCommand::ExecuteElevated));
+            } else if shift {
+                state.push(PendingEvent::AppMessage(
+                    WM_APP_EXEC_SECONDARY,
+                    WPARAM(0),
+                    LPARAM(0),
+                ));
+            } else {
+                state.push(PendingEvent::Command(WindowCommand::ExecutePrimary));
+            }
             true
         }
         x if x == VK_BACK.0 => {
@@ -1249,24 +1340,26 @@ fn handle_key(hwnd: HWND, state: &HostState, vk: u16, ctrl: bool, shift: bool, a
         x if x == VK_LEFT.0 => {
             if !shift && state.prefer_horizontal_adjust.get() {
                 state.push(PendingEvent::Command(WindowCommand::AdjustHorizontal(-1)));
-            } else if !shift && state.input.borrow().is_empty() {
-                state.push(PendingEvent::Command(WindowCommand::CycleCategory(-1)));
-            } else if !state.input.borrow().is_empty()
-                && state.input.borrow_mut().move_left(shift)
-            {
-                state.push_query_changed();
+            } else {
+                let is_empty = state.input.borrow().is_empty();
+                if !shift && is_empty {
+                    state.push(PendingEvent::Command(WindowCommand::CycleCategory(-1)));
+                } else if !is_empty && state.input.borrow_mut().move_left(shift) {
+                    state.push_query_changed();
+                }
             }
             true
         }
         x if x == VK_RIGHT.0 => {
             if !shift && state.prefer_horizontal_adjust.get() {
                 state.push(PendingEvent::Command(WindowCommand::AdjustHorizontal(1)));
-            } else if !shift && state.input.borrow().is_empty() {
-                state.push(PendingEvent::Command(WindowCommand::CycleCategory(1)));
-            } else if !state.input.borrow().is_empty()
-                && state.input.borrow_mut().move_right(shift)
-            {
-                state.push_query_changed();
+            } else {
+                let is_empty = state.input.borrow().is_empty();
+                if !shift && is_empty {
+                    state.push(PendingEvent::Command(WindowCommand::CycleCategory(1)));
+                } else if !is_empty && state.input.borrow_mut().move_right(shift) {
+                    state.push_query_changed();
+                }
             }
             true
         }

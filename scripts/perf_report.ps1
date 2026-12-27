@@ -10,6 +10,20 @@ $root = Split-Path -Parent $PSScriptRoot
 Push-Location $root
 
 try {
+    # Remap local user & repo paths out of panic metadata inside the release binary.
+    $userProf = $env:USERPROFILE
+    $remapFlags = @(
+        "-C", "target-feature=+crt-static",
+        "-C", "link-arg=/OPT:REF",
+        "-C", "link-arg=/OPT:ICF",
+        "-C", "link-arg=/DEBUG:NONE",
+        "--remap-path-prefix=$root=/src"
+    )
+    if ($userProf) {
+        $remapFlags += "--remap-path-prefix=$userProf=/u"
+    }
+    $env:RUSTFLAGS = ($remapFlags -join ' ')
+
     if (-not $SkipBuild) {
         Write-Host "==> Building release binary..." -ForegroundColor Cyan
         cargo build --release --locked
@@ -19,9 +33,9 @@ try {
         }
     }
 
-    $exe = Join-Path $root 'target\x86_64-pc-windows-msvc\release\luma.exe'
+    $exe = Join-Path $root 'target\x86_64-pc-windows-msvc\release\guz.exe'
     if (-not (Test-Path $exe)) {
-        $exe = Join-Path $root 'target\release\luma.exe'
+        $exe = Join-Path $root 'target\release\guz.exe'
     }
     if (-not (Test-Path $exe)) {
         throw "Release binary not found at $exe"
@@ -45,7 +59,7 @@ try {
         $sections[$name] = $rawSize
     }
     $secSummary = ($sections.GetEnumerator() | Sort-Object Value -Descending | ForEach-Object { "$($_.Key)=$([math]::Round($_.Value / 1024, 1))KB" }) -join ', '
-    Write-Host "==> luma.exe: $exeBytes bytes ($exeKb KB / $exeMb MB) [$secSummary]" -ForegroundColor Green
+    Write-Host "==> guz.exe: $exeBytes bytes ($exeKb KB / $exeMb MB) [$secSummary]" -ForegroundColor Green
 
     if (-not $SkipTests) {
         Write-Host "==> Running release unit tests..." -ForegroundColor Cyan
@@ -56,11 +70,11 @@ try {
     $smoke = $null
     $latestJson = Join-Path $root 'perf\latest.json'
     if (-not $SkipSmoke) {
-        Write-Host "==> Running luma.exe --perf-smoke..." -ForegroundColor Cyan
+        Write-Host "==> Running guz.exe --perf-smoke..." -ForegroundColor Cyan
         if (Test-Path $latestJson) { Remove-Item $latestJson -Force }
         $proc = Start-Process -FilePath $exe -ArgumentList '--perf-smoke', '--out', $latestJson -Wait -PassThru -WindowStyle Hidden
         if ($proc.ExitCode -ne 0) {
-            Write-Warning "luma.exe --perf-smoke exited with code $($proc.ExitCode)"
+            Write-Warning "guz.exe --perf-smoke exited with code $($proc.ExitCode)"
         }
         if (Test-Path $latestJson) {
             $smoke = Get-Content $latestJson -Raw | ConvertFrom-Json
@@ -83,12 +97,13 @@ try {
         if ($smoke.idle_cpu_percent -gt 0.05) { $violations += "Idle CPU > 0.05% ($($smoke.idle_cpu_percent)%)" }
         if ($smoke.wake_to_frame_ms -gt 20.0) { $violations += "Wake > 20 ms ($($smoke.wake_to_frame_ms) ms)" }
         if ($smoke.query_us -gt 5000.0) { $violations += "Query > 5 ms ($($smoke.query_us) us)" }
+        if ($smoke.fps -gt 0 -and $smoke.fps -lt 60.0) { $violations += "FPS < 60 ($($smoke.fps))" }
     }
 
     $histPath = Join-Path $root 'perf\HISTORY.md'
     if (-not (Test-Path $histPath)) {
         @(
-            '# Luma Performance History',
+            '# Guz Performance History',
             '',
             '| Timestamp (UTC) | Label | EXE (KB) | Sections | WS (MB) | Priv (MB) | Idle CPU% | Wake (ms) | Query (us) | FPS | p95 (ms) | p99 (ms) | Jank | Status |',
             '| :--- | :--- | ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |'
@@ -118,11 +133,11 @@ try {
     $p99Col = if ($smoke) { $smoke.p99_ms } else { '-' }
     $jkCol = if ($smoke) { $smoke.jank_frames } else { '-' }
 
-    $row = "| $ts | $Label | $exeKb | $secSummary | $wsCol | $prCol | $cpuCol | $wkCol | $qCol | $fpsCol | $p95Col | $p99Col | $jkCol | $status |"
+    $row = "| $ts | $Label | $exeKb | ``$secSummary`` | $wsCol | $prCol | $cpuCol | $wkCol | $qCol | $fpsCol | $p95Col | $p99Col | $jkCol | $status |"
     Add-Content -Path $histPath -Value $row -Encoding UTF8
 
     if ($violations.Count -gt 0) {
-        Write-Warning ("Budget alerts: " + ($violations -join '; '))
+        Write-Warning ("Budget warnings: " + ($violations -join '; '))
     } else {
         Write-Host "==> All performance budgets PASS!" -ForegroundColor Green
     }

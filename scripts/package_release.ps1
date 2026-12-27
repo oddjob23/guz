@@ -31,6 +31,19 @@ try {
     }
 
     if ($Build) {
+        $userProf = $env:USERPROFILE
+        $remapFlags = @(
+            "-C", "target-feature=+crt-static",
+            "-C", "link-arg=/OPT:REF",
+            "-C", "link-arg=/OPT:ICF",
+            "-C", "link-arg=/DEBUG:NONE",
+            "--remap-path-prefix=$root=/src"
+        )
+        if ($userProf) {
+            $remapFlags += "--remap-path-prefix=$userProf=/u"
+        }
+        $env:RUSTFLAGS = ($remapFlags -join ' ')
+
         Write-Host "==> Building release binary..." -ForegroundColor Cyan
         cargo build --release --locked
         if ($LASTEXITCODE -ne 0) {
@@ -42,8 +55,8 @@ try {
     }
 
     $exeCandidates = @(
-        (Join-Path $root 'target\x86_64-pc-windows-msvc\release\luma.exe'),
-        (Join-Path $root 'target\release\luma.exe')
+        (Join-Path $root 'target\x86_64-pc-windows-msvc\release\guz.exe'),
+        (Join-Path $root 'target\release\guz.exe')
     )
     $exePath = $null
     foreach ($candidate in $exeCandidates) {
@@ -68,7 +81,7 @@ try {
         throw "Required profiles directory missing: $profilesSrc"
     }
 
-    $packageName = "luma-v$version-win64"
+    $packageName = "guz-v$version-win64"
     $distDir = Join-Path $root 'dist'
     $stageDir = Join-Path $distDir $packageName
     $zipPath = Join-Path $distDir "$packageName.zip"
@@ -83,7 +96,7 @@ try {
     New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
 
     Write-Host "==> Staging $packageName..." -ForegroundColor Cyan
-    Copy-Item -LiteralPath $exePath -Destination (Join-Path $stageDir 'luma.exe') -Force
+    Copy-Item -LiteralPath $exePath -Destination (Join-Path $stageDir 'guz.exe') -Force
     foreach ($fileName in $requiredFiles) {
         Copy-Item -LiteralPath (Join-Path $root $fileName) -Destination (Join-Path $stageDir $fileName) -Force
     }
@@ -94,16 +107,16 @@ try {
 
     Write-Host "==> Generating SHA-256 checksums..." -ForegroundColor Cyan
     $zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-    $exeHash = (Get-FileHash -LiteralPath (Join-Path $stageDir 'luma.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
+    $exeHash = (Get-FileHash -LiteralPath (Join-Path $stageDir 'guz.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
     $sumLines = @(
         "$zipHash  $packageName.zip",
-        "$exeHash  $packageName/luma.exe"
+        "$exeHash  $packageName/guz.exe"
     )
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     [System.IO.File]::WriteAllLines($sumsPath, $sumLines, $utf8NoBom)
 
     $zipBytes = (Get-Item -LiteralPath $zipPath).Length
-    $exeBytes = (Get-Item -LiteralPath (Join-Path $stageDir 'luma.exe')).Length
+    $exeBytes = (Get-Item -LiteralPath (Join-Path $stageDir 'guz.exe')).Length
     Write-Host "==> Packaged successfully!" -ForegroundColor Green
     Write-Host "    Stage: $stageDir"
     Write-Host "    EXE:   $([math]::Round($exeBytes / 1KB, 1)) KB ($exeBytes bytes)"

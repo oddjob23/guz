@@ -1,4 +1,4 @@
-//! Windows 11 Mica Direct2D UI components matching Luma's 9-screen visual language.
+//! Windows 11 Mica Direct2D UI components matching Guz's visual language.
 //!
 //! Layout constants are shared with `HitLayout` so rendering and mouse hit-testing
 //! always stay pixel-identical without duplicating math.
@@ -1309,7 +1309,7 @@ fn draw_empty_preview(
         dc,
         brush,
         &formats.subtitle,
-        "Type to search Luma",
+        "Type to search Guz",
         D2D_RECT_F {
             left: rect.left + 12.0,
             top: cy + 32.0,
@@ -2074,7 +2074,13 @@ pub fn draw_settings(
             right: r.right,
             bottom: y + (row_h + 22.0) * 0.5,
         };
-        hit.plugin_toggles.push((idx, sw_rect));
+        let row_hit = D2D_RECT_F {
+            left: list_rect.left + 6.0,
+            top: y + 2.0,
+            right: list_rect.right - 6.0,
+            bottom: y + row_h - 2.0,
+        };
+        hit.plugin_toggles.push((idx, row_hit));
         draw_toggle_switch(rt, brush, sw_rect, plugin.enabled, tokens);
 
         let state_lbl = if plugin.enabled { "ON" } else { "OFF" };

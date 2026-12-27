@@ -31,7 +31,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetWindow,
-    GetWindowLongW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HWND_BROADCAST,
+    GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId, HWND_BROADCAST,
     IsWindow, IsWindowVisible, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE,
     WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
@@ -293,13 +293,13 @@ const STATIC_SHORTCUTS: &[WindowsShortcut] = &[
 
 const STATIC_COMMANDS: &[StaticSystemCmd] = &[
     StaticSystemCmd {
-        id: "sys:luma-settings",
-        title: "Luma Settings & Plugins",
-        subtitle: "Configure Luma plugins, hotkeys, and preferences (Ctrl+,)",
-        keywords: "luma settings plugins preferences config",
+        id: "sys:guz-settings",
+        title: "Guz Settings & Plugins",
+        subtitle: "Configure Guz plugins, hotkeys, and preferences (Ctrl+,)",
+        keywords: "guz settings plugins preferences config",
         target: "",
         icon: BuiltinIcon::Settings,
-        badge: "Luma",
+        badge: "Guz",
         shortcut: Some("Ctrl + ,"),
         can_elevate: false,
         confirm: false,
@@ -583,14 +583,14 @@ const STATIC_COMMANDS: &[StaticSystemCmd] = &[
     StaticSystemCmd {
         id: "sys:empty-trash",
         title: "Empty Recycle Bin",
-        subtitle: "Permanently delete items in the Recycle Bin",
+        subtitle: "Permanently delete items in the Recycle Bin (asks for confirmation)",
         keywords: "empty recycle bin trash delete cleanup",
         target: "",
         icon: BuiltinIcon::Warning,
-        badge: "Utility",
+        badge: "Confirm",
         shortcut: None,
         can_elevate: false,
-        confirm: false,
+        confirm: true,
     },
     StaticSystemCmd {
         id: "sys:toggle-dark",
@@ -866,7 +866,7 @@ impl LauncherPlugin for SystemPlugin {
         }
 
         match item_id {
-            "sys:luma-settings" => ExecOutcome::SwitchMode(UiMode::Settings),
+            "sys:guz-settings" => ExecOutcome::SwitchMode(UiMode::Settings),
             "sys:restart-explorer" => {
                 restart_explorer();
                 ExecOutcome::KeepOpen {
@@ -899,7 +899,7 @@ impl LauncherPlugin for SystemPlugin {
                 {
                     return outcome;
                 }
-                let _ = Command::new("shutdown")
+                let _ = Command::new(crate::launch::windows_system_exe("shutdown.exe"))
                     .args(["/r", "/t", "0"])
                     .creation_flags(CREATE_NO_WINDOW)
                     .spawn();
@@ -912,22 +912,27 @@ impl LauncherPlugin for SystemPlugin {
                 ) {
                     return outcome;
                 }
-                let _ = Command::new("shutdown")
+                let _ = Command::new(crate::launch::windows_system_exe("shutdown.exe"))
                     .args(["/s", "/t", "0"])
                     .creation_flags(CREATE_NO_WINDOW)
                     .spawn();
                 ExecOutcome::Dismiss
             }
             "sys:empty-trash" => {
-                let flags = SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND;
-                let res = unsafe { SHEmptyRecycleBinW(None, PCWSTR::null(), flags) };
-                let msg = match res {
-                    Ok(()) => "Recycle Bin emptied",
-                    Err(e) if e.code().0 == E_UNEXPECTED_HR => "Recycle Bin is already empty",
-                    Err(_) => "Could not empty Recycle Bin",
-                };
+                if let Some(outcome) = self.check_or_arm_confirm(
+                    "sys:empty-trash",
+                    "Empty Recycle Bin permanently? Press Enter again to confirm.",
+                ) {
+                    return outcome;
+                }
+                std::thread::spawn(|| {
+                    let flags = SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND;
+                    unsafe {
+                        let _ = SHEmptyRecycleBinW(None, PCWSTR::null(), flags);
+                    }
+                });
                 ExecOutcome::KeepOpen {
-                    toast: Some(msg.to_string()),
+                    toast: Some("Emptying Recycle Bin…".to_string()),
                 }
             }
             "sys:toggle-dark" => match toggle_dark_mode() {
@@ -944,7 +949,7 @@ impl LauncherPlugin for SystemPlugin {
                 Err(msg) => ExecOutcome::KeepOpen { toast: Some(msg) },
             },
             "sys:flush-dns" => {
-                let ok = Command::new("ipconfig")
+                let ok = Command::new(crate::launch::windows_system_exe("ipconfig.exe"))
                     .arg("/flushdns")
                     .creation_flags(CREATE_NO_WINDOW)
                     .status()
@@ -1173,7 +1178,7 @@ fn restart_explorer() {
         }
     }
     std::thread::sleep(Duration::from_millis(300));
-    let _ = Command::new("explorer.exe").spawn();
+    let _ = Command::new(crate::launch::windows_system_exe("explorer.exe")).spawn();
 }
 
 // ---------------------------------------------------------------------------
@@ -1254,11 +1259,7 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
         if pid == state.self_pid {
             return BOOL(1);
         }
-        let len = GetWindowTextLengthW(hwnd);
-        if len <= 0 {
-            return BOOL(1);
-        }
-        let mut buf = vec![0u16; len as usize + 1];
+        let mut buf = [0u16; 256];
         let written = GetWindowTextW(hwnd, &mut buf);
         if written <= 0 {
             return BOOL(1);

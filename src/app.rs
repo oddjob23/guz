@@ -1,4 +1,4 @@
-//! Central Luma application controller coordinating Win32 windowing, Direct2D
+//! Central Guz application controller coordinating Win32 windowing, Direct2D
 //! rendering, 120 Hz spring animations, indexing, fuzzy matching, icons, plugins,
 //! and Day-0 performance telemetry.
 
@@ -25,13 +25,14 @@ use crate::render::{HitLayout, Renderer};
 use crate::settings::{AppConfig, MonitorProfileConfig, ThemeMode, load_config, load_monitor_profiles, save_config};
 use crate::window::{
     DEFAULT_WIDTH_DP, HotkeyRegistration, WM_APP_CARET_BLINK, WM_APP_ENTER_UP,
-    WM_APP_HOTKEY_GUARD_CHANGED, WM_APP_OPEN_SETTINGS, WM_APP_SELECT_CATEGORY, WM_APP_SHIFT_TAB,
-    WindowCallbacks, WindowHost, acquire_single_instance, active_monitor_geometry,
-    clear_hwnd_input, dpi_scale_for_hwnd, enable_per_monitor_dpi_v2, hide_hwnd,
-    is_hotkey_manual_paused_hwnd, is_hwnd_visible, resize_hwnd_px, select_all_hwnd_input,
+    WM_APP_EXEC_SECONDARY, WM_APP_HOTKEY_GUARD_CHANGED, WM_APP_OPEN_SETTINGS,
+    WM_APP_SELECT_CATEGORY, WM_APP_SETTINGS_SPACE, WM_APP_SHIFT_TAB, WindowCallbacks, WindowHost,
+    acquire_single_instance, active_monitor_geometry, clear_hwnd_input, dpi_scale_for_hwnd,
+    enable_per_monitor_dpi_v2, hide_hwnd, is_hotkey_manual_paused_hwnd, is_hwnd_visible,
+    register_hotkey_spec_hwnd, resize_hwnd_px, select_all_hwnd_input, set_backdrop_hwnd,
     set_caret_blink_timer, set_hotkey_guard_config_hwnd, set_hwnd_input, set_perf_hud_timer,
-    set_prefer_horizontal_adjust_hwnd, set_suppress_focus_hide_hwnd, show_hwnd_at_cursor,
-    system_is_dark, toggle_hotkey_manual_pause_hwnd, wake_message_loop_hwnd,
+    set_prefer_horizontal_adjust_hwnd, set_settings_mode_hwnd, set_suppress_focus_hide_hwnd,
+    show_hwnd_at_cursor, system_is_dark, toggle_hotkey_manual_pause_hwnd, wake_message_loop_hwnd,
 };
 
 const MAX_VISIBLE_ROWS: usize = 6;
@@ -45,7 +46,7 @@ struct HoldDelete {
     via_mouse: bool,
 }
 
-pub struct LumaApp {
+pub struct GuzApp {
     hwnd: HWND,
     config: AppConfig,
     monitor_profiles: Vec<MonitorProfileConfig>,
@@ -73,7 +74,7 @@ pub struct LumaApp {
     force_dirty: bool,
 }
 
-impl LumaApp {
+impl GuzApp {
     pub fn new(
         host: &mut WindowHost,
         config: AppConfig,
@@ -110,7 +111,7 @@ impl LumaApp {
             HotkeyRegistration::Fallback(label) => {
                 if let Some(tray) = host.tray() {
                     tray.show_warning_balloon(
-                        "Luma Hotkey Conflict",
+                        "Guz Hotkey Conflict",
                         &format!("{} was taken; using {} instead.", config.hotkey, label),
                     );
                 }
@@ -119,7 +120,7 @@ impl LumaApp {
             HotkeyRegistration::Failed(code) => {
                 if let Some(tray) = host.tray() {
                     tray.show_warning_balloon(
-                        "Luma Hotkey Unavailable",
+                        "Guz Hotkey Unavailable",
                         &format!("Could not register {} (error {code}). Use the tray icon.", config.hotkey),
                     );
                 }
@@ -130,6 +131,7 @@ impl LumaApp {
         if !probe_only_monitor {
             set_hotkey_guard_config_hwnd(hwnd, config.pause_in_fullscreen, &config.disabled_apps);
         }
+        set_backdrop_hwnd(hwnd, is_dark, config.use_acrylic, config.theme == ThemeMode::System);
 
         let mut state = UiState::default();
         state.is_dark = is_dark;
@@ -197,6 +199,7 @@ impl LumaApp {
         }
         self.state.mode = mode;
         self.state.selected_action = 0;
+        set_settings_mode_hwnd(self.hwnd, mode == UiMode::Settings);
         if mode == UiMode::MonitorControl {
             self.plugins.refresh_monitor();
             self.state.monitor_status = self.plugins.monitor_snapshot();
@@ -275,7 +278,11 @@ impl LumaApp {
                 .map(|e| e.kind == crate::core::AppKind::BrokenShortcut)
                 .unwrap_or(false);
             if is_broken {
-                let lnk_path = item.id.strip_prefix("lnk:").unwrap_or(&item.id);
+                let lnk_path = item
+                    .id
+                    .strip_prefix("broken:")
+                    .or_else(|| item.id.strip_prefix("lnk:"))
+                    .unwrap_or(&item.id);
                 match move_to_recycle_bin(lnk_path) {
                     Ok(()) => {
                         self.indexer.trigger_reindex();
@@ -424,7 +431,9 @@ impl LumaApp {
 
         if self.state.mode != UiMode::Compact {
             for item in &self.state.results {
-                if let IconRef::ShellPath(path) = &item.icon {
+                if let IconRef::ShellPath(path) = &item.icon
+                    && !self.renderer.has_icon(path)
+                {
                     self.icons.request(path);
                 }
             }
@@ -592,8 +601,46 @@ impl LumaApp {
 
         if item.plugin_id == "apps" {
             let outcome = match effective_action {
-                ActionKind::Reveal => ExecOutcome::RevealPath(item.id.clone()),
-                ActionKind::CopyPath => ExecOutcome::CopyToClipboard(item.id.clone()),
+                ActionKind::Reveal => {
+                    let snap = self.indexer.snapshot();
+                    let target = snap
+                        .entries
+                        .iter()
+                        .find(|e| e.id == item.id)
+                        .and_then(|e| {
+                            if !e.target.is_empty() && !e.target.to_ascii_lowercase().starts_with("shell:") {
+                                Some(e.target.clone())
+                            } else {
+                                None
+                            }
+                        });
+                    if let Some(path) = target {
+                        ExecOutcome::RevealPath(path)
+                    } else {
+                        self.set_toast("Cannot reveal UWP / virtual app");
+                        return;
+                    }
+                }
+                ActionKind::CopyPath => {
+                    let snap = self.indexer.snapshot();
+                    let text = snap
+                        .entries
+                        .iter()
+                        .find(|e| e.id == item.id)
+                        .and_then(|e| {
+                            if !e.target.is_empty() {
+                                Some(e.target.clone())
+                            } else {
+                                e.aumid.clone()
+                            }
+                        });
+                    if let Some(t) = text {
+                        ExecOutcome::CopyToClipboard(t)
+                    } else {
+                        self.set_toast("No path available");
+                        return;
+                    }
+                }
                 ActionKind::RunElevated => {
                     let snap = self.indexer.snapshot();
                     if let Some(entry) = snap.entries.iter().find(|e| e.id == item.id) {
@@ -712,6 +759,18 @@ impl LumaApp {
         let is_dark = resolve_is_dark(&self.config);
         self.state.is_dark = is_dark;
         self.state.use_acrylic = self.config.use_acrylic;
+        set_backdrop_hwnd(
+            self.hwnd,
+            is_dark,
+            self.config.use_acrylic,
+            self.config.theme == ThemeMode::System,
+        );
+        let reg = register_hotkey_spec_hwnd(self.hwnd, &self.config.hotkey);
+        self.state.hotkey_label = match reg {
+            HotkeyRegistration::Primary => self.config.hotkey.clone(),
+            HotkeyRegistration::Fallback(label) => label.to_string(),
+            HotkeyRegistration::Failed(_) => "Tray only".to_string(),
+        };
         self.plugins.sync_enabled(self.config.enabled_plugins.clone());
         set_hotkey_guard_config_hwnd(
             self.hwnd,
@@ -777,7 +836,7 @@ impl LumaApp {
     }
 }
 
-impl WindowCallbacks for LumaApp {
+impl WindowCallbacks for GuzApp {
     fn hwnd(&self) -> HWND {
         self.hwnd
     }
@@ -1182,6 +1241,14 @@ impl WindowCallbacks for LumaApp {
             WM_APP_OPEN_SETTINGS => {
                 self.set_mode(UiMode::Settings);
             }
+            WM_APP_SETTINGS_SPACE => {
+                if self.state.mode == UiMode::Settings {
+                    self.execute_action(ActionKind::Primary);
+                }
+            }
+            WM_APP_EXEC_SECONDARY => {
+                self.execute_action(ActionKind::Secondary);
+            }
             WM_APP_HOTKEY_GUARD_CHANGED => {
                 self.state.plugin_toggles = self.build_settings_toggles();
                 self.force_dirty = true;
@@ -1244,8 +1311,12 @@ impl WindowCallbacks for LumaApp {
         }
 
         let metrics = self.sampler.last();
-        let snap = self.frame_tracker.snapshot(&metrics);
-        self.frame_tracker.copy_sparkline(&mut self.sparkline_buf);
+        let snap = if self.state.show_perf_hud || self.state.mode == UiMode::Settings {
+            self.frame_tracker.copy_sparkline(&mut self.sparkline_buf);
+            self.frame_tracker.snapshot(&metrics)
+        } else {
+            crate::perf::PerfSnapshot::default()
+        };
 
         let still_animating = self.renderer.render_frame(
             &self.state,
@@ -1286,9 +1357,9 @@ pub(crate) fn resolve_mode_for_query(
     current_mode: UiMode,
     text_changed: bool,
 ) -> (UiMode, Category) {
-    if trimmed.eq_ignore_ascii_case("luma settings")
+    if trimmed.eq_ignore_ascii_case("guz settings")
         || trimmed.eq_ignore_ascii_case(">settings")
-        || trimmed.eq_ignore_ascii_case("luma plugins")
+        || trimmed.eq_ignore_ascii_case("guz plugins")
     {
         return (UiMode::Settings, active_category);
     }
@@ -1383,7 +1454,7 @@ pub fn run_interactive(start_with_perf_hud: bool) {
     let Ok(mut host) = WindowHost::create(is_dark, config.use_acrylic) else {
         return;
     };
-    let Ok(mut app) = LumaApp::new(&mut host, config, profiles, start_with_perf_hud, false) else {
+    let Ok(mut app) = GuzApp::new(&mut host, config, profiles, start_with_perf_hud, false) else {
         return;
     };
 
@@ -1393,7 +1464,7 @@ pub fn run_interactive(start_with_perf_hud: bool) {
     app.shutdown();
 }
 
-/// Automated Day-0 performance smoke test (`luma.exe --perf-smoke --out <json>`).
+/// Automated Day-0 performance smoke test (`guz.exe --perf-smoke --out <json>`).
 ///
 /// Creates the real Win32 + Direct2D/DirectComposition window (probe-only monitor,
 /// ZERO DDC/CI writes), renders 120 real animated frames, benchmarks 2,000-item
@@ -1412,7 +1483,7 @@ pub fn run_perf_smoke(out_path: &str) {
         return;
     };
     host.set_suppress_focus_hide(true);
-    let Ok(mut app) = LumaApp::new(&mut host, config, profiles, true, true) else {
+    let Ok(mut app) = GuzApp::new(&mut host, config, profiles, true, true) else {
         return;
     };
     let startup_warmup_ms = ticks_to_ms(qpc_now_ticks() - startup_start, app.qpc_freq) as f32;
@@ -1556,7 +1627,7 @@ mod tests {
             (UiMode::Search, Category::All)
         );
         assert_eq!(
-            resolve_mode_for_query("luma settings", Category::All, UiMode::Search, true),
+            resolve_mode_for_query("guz settings", Category::All, UiMode::Search, true),
             (UiMode::Settings, Category::All)
         );
         assert_eq!(

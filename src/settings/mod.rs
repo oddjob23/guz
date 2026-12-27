@@ -1,4 +1,4 @@
-//! Persistent TOML configuration and monitor hardware profiles for Luma.
+//! Persistent TOML configuration and monitor hardware profiles for Guz.
 
 #![allow(dead_code)]
 
@@ -245,23 +245,23 @@ impl Default for MonitorProfilesFile {
     }
 }
 
-/// Directory storing Luma's TOML configuration (`%AppData%\luma`).
+/// Directory storing Guz's TOML configuration (`%AppData%\guz`).
 pub fn config_dir() -> PathBuf {
     if let Some(appdata) = std::env::var_os("APPDATA") {
-        let dir = PathBuf::from(appdata).join("luma");
+        let dir = PathBuf::from(appdata).join("guz");
         if !dir.as_os_str().is_empty() {
             return dir;
         }
     }
-    PathBuf::from("luma")
+    PathBuf::from("guz")
 }
 
-/// Full path to `%AppData%\luma\config.toml`.
+/// Full path to `%AppData%\guz\config.toml`.
 pub fn config_path() -> PathBuf {
     config_dir().join("config.toml")
 }
 
-/// Full path to `%AppData%\luma\monitor_profiles.toml`.
+/// Full path to `%AppData%\guz\monitor_profiles.toml`.
 pub fn monitor_profiles_path() -> PathBuf {
     config_dir().join("monitor_profiles.toml")
 }
@@ -323,14 +323,14 @@ pub fn load_config() -> AppConfig {
     cfg
 }
 
-/// Save `config.toml` atomically to `%AppData%\luma\config.toml`.
+/// Save `config.toml` atomically to `%AppData%\guz\config.toml`.
 pub fn save_config(cfg: &AppConfig) -> io::Result<()> {
     let content = toml::to_string_pretty(cfg)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
     write_atomic(&config_path(), &content)
 }
 
-/// Load monitor profiles from `%AppData%\luma\monitor_profiles.toml`.
+/// Load monitor profiles from `%AppData%\guz\monitor_profiles.toml`.
 ///
 /// Always ensures the pre-seeded Dell U3225QE (`DEL436F`) profile is available if not overridden.
 pub fn load_monitor_profiles() -> Vec<MonitorProfileConfig> {
@@ -350,7 +350,7 @@ pub fn load_monitor_profiles() -> Vec<MonitorProfileConfig> {
     profiles
 }
 
-/// Persist monitor profiles to `%AppData%\luma\monitor_profiles.toml`.
+/// Persist monitor profiles to `%AppData%\guz\monitor_profiles.toml`.
 pub fn save_monitor_profiles(profiles: &[MonitorProfileConfig]) -> io::Result<()> {
     let wrapper = MonitorProfilesFile {
         profiles: profiles.to_vec(),

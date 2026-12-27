@@ -6,7 +6,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-const CACHE_MAGIC: &[u8; 8] = b"LUMAICON";
+const CACHE_MAGIC: &[u8; 8] = b"GUZICON1";
 const CACHE_VERSION: u32 = 1;
 const MAX_CACHE_ENTRIES: usize = 512;
 const MAX_ICON_DIM: u32 = 256;
@@ -19,7 +19,7 @@ pub struct CachedIcon {
     pub bgra: Vec<u8>,
 }
 
-/// Binary cache stored at `%LocalAppData%\luma\icons.cache`.
+/// Binary cache stored at `%LocalAppData%\guz\icons.cache`.
 #[derive(Debug, Default)]
 pub struct IconDiskCache {
     path: Option<PathBuf>,
@@ -30,7 +30,7 @@ pub struct IconDiskCache {
 
 impl IconDiskCache {
     pub fn default_path() -> Option<PathBuf> {
-        crate::indexer::luma_data_dir().map(|dir| dir.join("icons.cache"))
+        crate::indexer::guz_data_dir().map(|dir| dir.join("icons.cache"))
     }
 
     pub fn load_default() -> Self {

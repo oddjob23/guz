@@ -105,7 +105,7 @@ fn process_exe_name(pid: u32) -> Option<String> {
     Some(name.to_owned())
 }
 
-/// Returns a short reason string when Luma's global wake hotkey should be suppressed
+/// Returns a short reason string when Guz's global wake hotkey should be suppressed
 /// for the current foreground window (e.g. `"excluded_app"` or `"fullscreen"`).
 pub fn should_suppress_hotkey(
     self_hwnd: HWND,

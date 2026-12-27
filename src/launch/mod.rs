@@ -27,8 +27,8 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, EnumChildWindows, EnumWindows, GW_OWNER,
-    GWL_EXSTYLE, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindow,
+    GWL_EXSTYLE, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowTextW,
+    GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindow,
     IsWindowVisible, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
     SetForegroundWindow, SetWindowPos, ShowWindow, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
@@ -210,16 +210,14 @@ fn is_candidate_top_window(hwnd: HWND, self_pid: u32, allow_iconic: bool) -> Opt
         if pid == 0 || pid == self_pid {
             return None;
         }
-        let len = GetWindowTextLengthW(hwnd);
-        if len > 0 {
-            let mut buf = vec![0u16; len as usize + 1];
-            let written = GetWindowTextW(hwnd, &mut buf);
-            if written > 0 {
-                let title = String::from_utf16_lossy(&buf[..written as usize]);
-                if title == "Program Manager" {
-                    return None;
-                }
-            }
+        let mut buf = [0u16; 64];
+        let written = GetWindowTextW(hwnd, &mut buf);
+        if written > 0 && &buf[..written as usize] == [
+            b'P' as u16, b'r' as u16, b'o' as u16, b'g' as u16, b'r' as u16,
+            b'a' as u16, b'm' as u16, b' ' as u16, b'M' as u16, b'a' as u16,
+            b'n' as u16, b'a' as u16, b'g' as u16, b'e' as u16, b'r' as u16,
+        ] {
+            return None;
         }
         Some((pid, hwnd.0 as isize))
     }
@@ -333,7 +331,7 @@ fn spawn_focus_handoff(
     let luma_raw = luma_hwnd.map(|h| h.0 as isize);
     let self_pid = unsafe { GetCurrentProcessId() };
     let _ = thread::Builder::new()
-        .name("luma-focus".into())
+        .name("guz-focus".into())
         .spawn(move || {
             let luma_is_visible = || {
                 luma_raw
@@ -540,7 +538,8 @@ pub fn reveal_in_explorer(path: &str, luma_hwnd: Option<HWND>) -> Result<(), Str
     }
 
     let arg = format!("/select,\"{trimmed}\"");
-    let proc_opt = shell_execute("explorer.exe", Some(&arg), None, false)?;
+    let explorer = windows_system_exe("explorer.exe");
+    let proc_opt = shell_execute(&explorer, Some(&arg), None, false)?;
     let launched_pid = proc_opt.as_ref().and_then(OwnedProc::pid);
     spawn_focus_handoff(
         luma_hwnd,
@@ -612,16 +611,21 @@ pub fn copy_text_to_clipboard(hwnd: Option<HWND>, text: &str) -> Result<(), Stri
     Ok(())
 }
 
-/// Validates that a path is safe to send to the Recycle Bin (never drive roots or OS roots).
+/// Validates that a path is safe to send to the Recycle Bin (never drive roots, wildcards, or OS roots).
 pub fn is_safe_recycle_path(raw_path: &str) -> bool {
     let trimmed = raw_path.trim().trim_matches('"');
-    if trimmed.is_empty() || trimmed.to_ascii_lowercase().starts_with("shell:") {
+    if trimmed.is_empty()
+        || trimmed.contains('*')
+        || trimmed.contains('?')
+        || trimmed.starts_with(r"\\")
+        || trimmed.to_ascii_lowercase().starts_with("shell:")
+    {
         return false;
     }
     let norm = trimmed.replace('/', "\\");
     let stripped = norm.trim_end_matches('\\');
     if stripped.len() <= 2 && stripped.ends_with(':') {
-        return false; // Drive root like C:\
+        return false; // Drive root like C:\ or D:\
     }
     let lower = stripped.to_ascii_lowercase();
     let blocked_exact = [
@@ -634,17 +638,43 @@ pub fn is_safe_recycle_path(raw_path: &str) -> bool {
     if blocked_exact.contains(&lower.as_str()) {
         return false;
     }
+    for env_key in ["SystemRoot", "WINDIR", "ProgramFiles", "ProgramFiles(x86)", "ProgramData", "USERPROFILE"] {
+        if let Some(val) = std::env::var_os(env_key) {
+            let val_s = val.to_string_lossy().replace('/', "\\");
+            let val_l = val_s.trim_end_matches('\\').to_ascii_lowercase();
+            if !val_l.is_empty() && lower == val_l {
+                return false;
+            }
+        }
+    }
     true
 }
 
-/// Safely moves a file or shortcut to the Windows Recycle Bin (`FOF_ALLOWUNDO`).
+/// Resolves an absolute path inside `%SystemRoot%` to avoid CWD/PATH binary planting (CWE-426).
+pub fn windows_system_exe(exe_name: &str) -> String {
+    let root = std::env::var_os("SystemRoot")
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| r"C:\Windows".to_string());
+    let root = root.trim_end_matches('\\');
+    if exe_name.eq_ignore_ascii_case("explorer.exe") {
+        format!(r"{root}\explorer.exe")
+    } else {
+        format!(r"{root}\System32\{exe_name}")
+    }
+}
+
+/// Safely moves a single file or shortcut to the Windows Recycle Bin (`FOF_ALLOWUNDO`).
 pub fn move_to_recycle_bin(path: &str) -> Result<(), String> {
     if !is_safe_recycle_path(path) {
         return Err("Refusing to delete protected or empty path.".to_string());
     }
     let norm = path.trim().trim_matches('"').replace('/', "\\");
-    if !std::path::Path::new(&norm).exists() {
+    let meta_path = Path::new(&norm);
+    if !meta_path.exists() {
         return Err("File no longer exists.".to_string());
+    }
+    if !meta_path.is_file() {
+        return Err("Only individual files can be moved to the Recycle Bin.".to_string());
     }
 
     // SHFileOperationW requires a double-NUL-terminated UTF-16 string.
@@ -681,11 +711,15 @@ mod tests {
     fn recycle_path_safety_guard() {
         assert!(!is_safe_recycle_path(""));
         assert!(!is_safe_recycle_path("C:\\"));
+        assert!(!is_safe_recycle_path("D:\\"));
         assert!(!is_safe_recycle_path("C:\\Windows"));
         assert!(!is_safe_recycle_path("C:\\Program Files"));
         assert!(!is_safe_recycle_path("C:\\Users"));
+        assert!(!is_safe_recycle_path(r"\\?\C:\Windows\System32\cmd.exe"));
+        assert!(!is_safe_recycle_path(r"C:\Temp\*.txt"));
+        assert!(!is_safe_recycle_path(r"C:\Temp\file?.txt"));
         assert!(!is_safe_recycle_path("shell:AppsFolder\\Foo!App"));
-        assert!(is_safe_recycle_path("C:\\Users\\milos-dev\\Downloads\\old_notes.txt"));
+        assert!(is_safe_recycle_path("C:\\Users\\alice\\Downloads\\old_notes.txt"));
         assert!(is_safe_recycle_path("C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Broken.lnk"));
     }
 

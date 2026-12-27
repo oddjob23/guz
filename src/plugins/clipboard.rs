@@ -74,6 +74,13 @@ impl ClipboardPlugin {
         self.entries.lock().map(|e| e.len()).unwrap_or(0)
     }
 
+    /// Purges all captured clipboard history entries from memory (e.g. when toggled OFF).
+    pub fn clear(&self) {
+        if let Ok(mut entries) = self.entries.lock() {
+            entries.clear();
+        }
+    }
+
     /// Capture clipboard updates when `WM_CLIPBOARDUPDATE` arrives.
     ///
     /// Automatically ignores entries tagged with
@@ -206,7 +213,7 @@ impl LauncherPlugin for ClipboardPlugin {
 
         let mut emitted = 0usize;
         for (idx, entry) in sorted.into_iter().enumerate() {
-            if !q.is_empty() && !entry.text.to_ascii_lowercase().contains(&q) {
+            if !q.is_empty() && !contains_ascii_icase(&entry.text, &q) {
                 continue;
             }
             if emitted >= limit {
@@ -408,17 +415,56 @@ impl LauncherPlugin for ClipboardPlugin {
     }
 }
 
-fn privacy_formats() -> (u32, u32) {
-    static FORMATS: OnceLock<(u32, u32)> = OnceLock::new();
+fn privacy_formats() -> (u32, u32, u32, u32) {
+    static FORMATS: OnceLock<(u32, u32, u32, u32)> = OnceLock::new();
     *FORMATS.get_or_init(|| unsafe {
         let exclude = RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing"));
         let can_include = RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory"));
-        (exclude, can_include)
+        let viewer_ignore = RegisterClipboardFormatW(w!("Clipboard Viewer Ignore"));
+        let can_upload = RegisterClipboardFormatW(w!("CanUploadToCloudClipboard"));
+        (exclude, can_include, viewer_ignore, can_upload)
     })
 }
 
+fn contains_ascii_icase(haystack: &str, needle_lower: &str) -> bool {
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    let h = haystack.as_bytes();
+    h.windows(n.len())
+        .any(|w| w.eq_ignore_ascii_case(n))
+}
+
+fn clipboard_u32_flag_is_zero(fmt: u32) -> bool {
+    if fmt == 0 || unsafe { IsClipboardFormatAvailable(fmt) }.is_err() {
+        return false;
+    }
+    let Ok(handle) = (unsafe { GetClipboardData(fmt) }) else {
+        return false;
+    };
+    let hglobal = HGLOBAL(handle.0);
+    let ptr = unsafe { GlobalLock(hglobal) };
+    if ptr.is_null() {
+        return false;
+    }
+    let size = unsafe { GlobalSize(hglobal) };
+    let flag = if size >= 4 {
+        let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), 4) };
+        u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+    } else if size >= 1 {
+        unsafe { *ptr.cast::<u8>() as u32 }
+    } else {
+        1
+    };
+    unsafe {
+        let _ = GlobalUnlock(hglobal);
+    }
+    flag == 0
+}
+
 fn read_clipboard_text_if_allowed(hwnd: HWND) -> Option<String> {
-    let (fmt_exclude, fmt_can_include) = privacy_formats();
+    let (fmt_exclude, fmt_can_include, fmt_viewer_ignore, fmt_can_upload) = privacy_formats();
 
     unsafe {
         if OpenClipboard(Some(hwnd)).is_err() {
@@ -429,33 +475,16 @@ fn read_clipboard_text_if_allowed(hwnd: HWND) -> Option<String> {
         }
         let _guard = ClipboardGuard;
 
-        // Password managers set `ExcludeClipboardContentFromMonitorProcessing`.
-        if fmt_exclude != 0 && IsClipboardFormatAvailable(fmt_exclude).is_ok() {
+        // Password managers set `ExcludeClipboardContentFromMonitorProcessing` or `Clipboard Viewer Ignore` (KeePass).
+        if (fmt_exclude != 0 && IsClipboardFormatAvailable(fmt_exclude).is_ok())
+            || (fmt_viewer_ignore != 0 && IsClipboardFormatAvailable(fmt_viewer_ignore).is_ok())
+        {
             return None;
         }
 
-        // Windows 10/11 apps set `CanIncludeInClipboardHistory = 0` for sensitive items.
-        if fmt_can_include != 0
-            && IsClipboardFormatAvailable(fmt_can_include).is_ok()
-            && let Ok(handle) = GetClipboardData(fmt_can_include)
-        {
-            let hglobal = HGLOBAL(handle.0);
-            let ptr = GlobalLock(hglobal);
-            if !ptr.is_null() {
-                let size = GlobalSize(hglobal);
-                let flag = if size >= 4 {
-                    let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), 4);
-                    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
-                } else if size >= 1 {
-                    *ptr.cast::<u8>() as u32
-                } else {
-                    1
-                };
-                let _ = GlobalUnlock(hglobal);
-                if flag == 0 {
-                    return None;
-                }
-            }
+        // Windows 10/11 apps set `CanIncludeInClipboardHistory = 0` or `CanUploadToCloudClipboard = 0`.
+        if clipboard_u32_flag_is_zero(fmt_can_include) || clipboard_u32_flag_is_zero(fmt_can_upload) {
+            return None;
         }
 
         if IsClipboardFormatAvailable(CF_UNICODETEXT_ID).is_err() {
@@ -470,9 +499,17 @@ fn read_clipboard_text_if_allowed(hwnd: HWND) -> Option<String> {
         }
 
         let byte_size = GlobalSize(hglobal);
-        let max_u16 = (byte_size.min(MAX_TEXT_BYTES * 2)) / 2;
-        let slice = std::slice::from_raw_parts(ptr.cast::<u16>(), max_u16);
+        let total_u16 = byte_size / 2;
+        if total_u16 == 0 {
+            let _ = GlobalUnlock(hglobal);
+            return None;
+        }
+        let slice = std::slice::from_raw_parts(ptr.cast::<u16>(), total_u16);
         let len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+        if len > MAX_TEXT_BYTES {
+            let _ = GlobalUnlock(hglobal);
+            return None;
+        }
         let text = String::from_utf16_lossy(&slice[..len]);
         let _ = GlobalUnlock(hglobal);
         Some(text)

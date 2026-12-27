@@ -1,0 +1,69 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release-win64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build, test, and package portable ZIP
+        shell: pwsh
+        run: |
+          $env:RUSTFLAGS = "-C target-feature=+crt-static -C link-arg=/OPT:REF -C link-arg=/OPT:ICF -C link-arg=/DEBUG:NONE --remap-path-prefix=${{ github.workspace }}=/src --remap-path-prefix=$env:USERPROFILE=/u"
+          cargo build --release --locked
+          cargo test --release
+          ./scripts/package_release.ps1
+
+      - name: Verify PE hygiene (no VCRUNTIME140.dll, .rsrc present)
+        shell: pwsh
+        run: |
+          $exe = "dist\guz-${{ github.ref_name }}-win64\guz.exe"
+          if (-not (Test-Path $exe)) { throw "Expected $exe" }
+          $raw = [System.IO.File]::ReadAllBytes($exe)
+          $ascii = [System.Text.Encoding]::ASCII.GetString($raw)
+          if ($ascii -match "VCRUNTIME140\.dll") { throw "Unexpected dynamic VCRUNTIME140.dll import!" }
+          if (-not ($ascii -match "\.rsrc")) { throw "Missing .rsrc section!" }
+          Write-Host "PE hygiene verified!" -ForegroundColor Green
+
+      # Uncomment once enrolled in SignPath Foundation (free OSS signing) or Azure Trusted Signing:
+      # - name: Sign guz.exe (SignPath Foundation)
+      #   uses: signpath/github-action-submit-signing-request@v1
+      #   with:
+      #     api-token: '${{ secrets.SIGNPATH_API_TOKEN }}'
+      #     organization-id: '<org-id>'
+      #     project-slug: 'guz'
+      #     signing-policy-slug: 'release-signing'
+      #     github-artifact-id: '<artifact-id>'
+
+      - name: Build per-user Inno Setup installer
+        shell: pwsh
+        run: |
+          choco install innosetup --yes --no-progress
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\guz.iss
+          $inst = Get-ChildItem dist\GuzSetup-*-x64.exe | Select-Object -First 1
+          if ($inst) {
+            $hash = (Get-FileHash $inst.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            Add-Content -Path dist\SHA256SUMS.txt -Value "$hash  $($inst.Name)"
+          }
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/guz-*.zip
+            dist/GuzSetup-*-x64.exe
+            dist/SHA256SUMS.txt
+          generate_release_notes: true
