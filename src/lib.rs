@@ -1,2 +1,12 @@
+pub mod animate;
+pub mod app;
 pub mod core;
+pub mod icons;
+pub mod indexer;
+pub mod launch;
+pub mod matcher;
 pub mod perf;
+pub mod plugins;
+pub mod render;
+pub mod settings;
+pub mod window;

@@ -1,0 +1,982 @@
+//! Central Luma application controller coordinating Win32 windowing, Direct2D
+//! rendering, 120 Hz spring animations, indexing, fuzzy matching, icons, plugins,
+//! and Day-0 performance telemetry.
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+
+use crate::core::{
+    ActionKind, Category, ExecOutcome, IconRef, QueryCtx, UiMode, UiState,
+    WM_APP_ICON_READY, WM_APP_INDEX_READY, WM_APP_MONITOR_STATE, WM_APP_PLUGIN_INVALIDATE,
+    WindowCommand,
+};
+use crate::icons::{IconLoader, IconTile};
+use crate::indexer::{Indexer, IndexerConfig, build_synthetic_index, path_bins::PathScanConfig};
+use crate::launch::{copy_text_to_clipboard, launch_target, reveal_in_explorer};
+use crate::matcher::{FrecencyStore, FuzzyMatcher};
+use crate::perf::{FrameTracker, ProcessSampler, SPARKLINE_LEN, qpc_frequency, qpc_now_ticks, snapshot_to_json, ticks_to_ms};
+use crate::plugins::PluginManager;
+use crate::render::{HitLayout, Renderer};
+use crate::settings::{AppConfig, MonitorProfileConfig, ThemeMode, load_config, load_monitor_profiles, save_config};
+use crate::window::{
+    DEFAULT_WIDTH_DP, HotkeyRegistration, WM_APP_SELECT_CATEGORY, WindowCallbacks, WindowHost,
+    active_monitor_geometry, acquire_single_instance, clear_hwnd_input, dpi_scale_for_hwnd,
+    enable_per_monitor_dpi_v2, hide_hwnd, is_hwnd_visible, resize_hwnd_px,
+    set_hwnd_input, set_prefer_horizontal_adjust_hwnd, set_suppress_focus_hide_hwnd,
+    show_hwnd_at_cursor, system_is_dark, wake_message_loop_hwnd,
+};
+
+const MAX_VISIBLE_ROWS: usize = 6;
+const SLIDER_STEP: i32 = 5;
+
+pub struct LumaApp {
+    hwnd: HWND,
+    config: AppConfig,
+    monitor_profiles: Vec<MonitorProfileConfig>,
+    state: UiState,
+    renderer: Renderer,
+    hit_layout: HitLayout,
+    indexer: Indexer,
+    matcher: FuzzyMatcher,
+    frecency: FrecencyStore,
+    icons: IconLoader,
+    plugins: PluginManager,
+    frame_tracker: FrameTracker,
+    sampler: ProcessSampler,
+    sparkline_buf: [f32; SPARKLINE_LEN],
+    icon_drain_buf: Vec<IconTile>,
+    last_hud_sample: Instant,
+    toast_until: Option<Instant>,
+    width_dp: f32,
+    dpi_scale: f32,
+    qpc_freq: f64,
+    dragging_slider: Option<usize>,
+    last_visible_height_px: u32,
+    suppress_auto_hide: bool,
+    force_dirty: bool,
+}
+
+impl LumaApp {
+    pub fn new(
+        host: &mut WindowHost,
+        config: AppConfig,
+        monitor_profiles: Vec<MonitorProfileConfig>,
+        start_with_perf_hud: bool,
+        probe_only_monitor: bool,
+    ) -> windows::core::Result<Self> {
+        let hwnd = host.hwnd();
+        let mon = active_monitor_geometry();
+        let dpi_scale = dpi_scale_for_hwnd(hwnd).max(mon.dpi_scale).max(1.0);
+        let width_dp = DEFAULT_WIDTH_DP;
+        let max_height_dp = UiMode::Settings.target_height_dp();
+        let width_px = (width_dp * dpi_scale).round().max(1.0) as u32;
+        let init_height_px = (UiMode::Compact.target_height_dp() * dpi_scale).round().max(1.0) as u32;
+        let _ = max_height_dp;
+
+        let is_dark = resolve_is_dark(&config);
+        host.set_backdrop(is_dark, config.use_acrylic);
+
+        let renderer = Renderer::new(hwnd, width_px, init_height_px, dpi_scale, mon.refresh_hz)?;
+
+        let idx_cfg = indexer_config_from(&config);
+        let indexer = Indexer::new(Some(hwnd), idx_cfg);
+        let frecency = FrecencyStore::load_default();
+        let icons = IconLoader::new(Some(hwnd));
+        let plugins = PluginManager::new(&config, monitor_profiles.clone(), hwnd.0 as isize, probe_only_monitor);
+
+        let hotkey_label = match host.hotkey_mut().register_spec(&config.hotkey) {
+            HotkeyRegistration::Primary => config.hotkey.clone(),
+            HotkeyRegistration::Fallback(label) => {
+                if let Some(tray) = host.tray() {
+                    tray.show_warning_balloon(
+                        "Luma Hotkey Conflict",
+                        &format!("{} was taken; using {} instead.", config.hotkey, label),
+                    );
+                }
+                label.to_string()
+            }
+            HotkeyRegistration::Failed(code) => {
+                if let Some(tray) = host.tray() {
+                    tray.show_warning_balloon(
+                        "Luma Hotkey Unavailable",
+                        &format!("Could not register {} (error {code}). Use the tray icon.", config.hotkey),
+                    );
+                }
+                "Tray only".to_string()
+            }
+        };
+
+        let mut state = UiState::default();
+        state.is_dark = is_dark;
+        state.use_acrylic = config.use_acrylic;
+        state.show_perf_hud = start_with_perf_hud;
+        state.plugin_toggles = plugins.toggles();
+        state.hotkey_label = hotkey_label;
+        state.monitor_status = plugins.monitor_snapshot();
+
+        let mut app = Self {
+            hwnd,
+            config,
+            monitor_profiles,
+            state,
+            renderer,
+            hit_layout: HitLayout::default(),
+            indexer,
+            matcher: FuzzyMatcher::new(),
+            frecency,
+            icons,
+            plugins,
+            frame_tracker: FrameTracker::new(mon.refresh_hz),
+            sampler: ProcessSampler::new(),
+            sparkline_buf: [0.0; SPARKLINE_LEN],
+            icon_drain_buf: Vec::with_capacity(16),
+            last_hud_sample: Instant::now() - Duration::from_secs(1),
+            toast_until: None,
+            width_dp,
+            dpi_scale,
+            qpc_freq: qpc_frequency(),
+            dragging_slider: None,
+            last_visible_height_px: init_height_px,
+            suppress_auto_hide: false,
+            force_dirty: true,
+        };
+        app.recompute_results();
+        Ok(app)
+    }
+
+    fn set_mode(&mut self, mode: UiMode) {
+        if self.state.mode == mode {
+            return;
+        }
+        self.state.mode = mode;
+        self.state.selected_action = 0;
+        let prefer_horiz = matches!(mode, UiMode::MonitorControl);
+        set_prefer_horizontal_adjust_hwnd(self.hwnd, prefer_horiz);
+        self.renderer.anim.set_target_height(mode.target_height_dp());
+        self.renderer.anim.trigger_preview_fade();
+        if matches!(mode, UiMode::MonitorControl) {
+            self.plugins.refresh_monitor();
+            self.state.monitor_status = self.plugins.monitor_snapshot();
+        } else if matches!(mode, UiMode::Settings) {
+            self.state.plugin_toggles = self.plugins.toggles();
+        }
+        self.force_dirty = true;
+    }
+
+    fn set_toast(&mut self, msg: impl Into<String>) {
+        self.state.toast = Some(msg.into());
+        self.toast_until = Some(Instant::now() + Duration::from_millis(2200));
+        self.force_dirty = true;
+    }
+
+    fn show_overlay(&mut self) {
+        self.frame_tracker.mark_wake_start();
+        let mon = active_monitor_geometry();
+        self.dpi_scale = mon.dpi_scale.max(1.0);
+        self.frame_tracker.set_target_hz(mon.refresh_hz);
+        self.renderer.set_target_hz(mon.refresh_hz);
+        self.renderer.refresh_reduced_motion();
+
+        let target_h_dp = self.state.mode.target_height_dp();
+        let w_px = (self.width_dp * self.dpi_scale).round().max(1.0) as u32;
+        let h_px = (target_h_dp * self.dpi_scale).round().max(1.0) as u32;
+        self.last_visible_height_px = h_px;
+        let _ = self.renderer.resize(w_px, h_px, self.dpi_scale);
+
+        show_hwnd_at_cursor(self.hwnd, self.width_dp, target_h_dp);
+        self.renderer.begin_open();
+        self.state.status_badge = self.plugins.status_badge();
+        self.recompute_results();
+        self.force_dirty = true;
+        wake_message_loop_hwnd(self.hwnd);
+    }
+
+    fn begin_hide(&mut self) {
+        if !is_hwnd_visible(self.hwnd) {
+            return;
+        }
+        self.dragging_slider = None;
+        self.renderer.begin_close();
+        self.force_dirty = true;
+        wake_message_loop_hwnd(self.hwnd);
+    }
+
+    fn finish_hide(&mut self) {
+        hide_hwnd(self.hwnd);
+        self.frame_tracker.pause_idle();
+        let _ = self.frecency.save_if_dirty();
+    }
+
+    fn recompute_results(&mut self) {
+        let start = qpc_now_ticks();
+        let trimmed = self.state.query.trim();
+        let snapshot = self.indexer.snapshot();
+        let max_results = self.config.max_results.clamp(4, 24);
+
+        self.state.results.clear();
+
+        if trimmed.eq_ignore_ascii_case("settings") || trimmed.eq_ignore_ascii_case("plugins") {
+            self.state.mode = UiMode::Settings;
+            self.state.plugin_toggles = self.plugins.toggles();
+            self.renderer.anim.set_target_height(UiMode::Settings.target_height_dp());
+        } else if trimmed.eq_ignore_ascii_case("monitor") || trimmed.eq_ignore_ascii_case("dell") {
+            self.state.mode = UiMode::MonitorControl;
+            self.state.monitor_status = self.plugins.monitor_snapshot();
+            set_prefer_horizontal_adjust_hwnd(self.hwnd, true);
+            self.renderer.anim.set_target_height(UiMode::MonitorControl.target_height_dp());
+        } else if matches!(self.state.mode, UiMode::Compact | UiMode::Search | UiMode::Clipboard) {
+            set_prefer_horizontal_adjust_hwnd(self.hwnd, false);
+            if matches!(self.state.mode, UiMode::Clipboard) {
+                let ctx = QueryCtx {
+                    raw_query: &self.state.query,
+                    trimmed,
+                    active_category: Category::Clipboard,
+                    index: &snapshot,
+                    max_results,
+                };
+                self.plugins.query(&ctx, &mut self.state.results);
+                self.state.total_matches = self.state.results.len();
+            } else {
+                let mut total = 0usize;
+                let include_apps = matches!(self.state.active_category, Category::All | Category::Apps);
+                if include_apps {
+                    total += self.matcher.match_apps_filtered(
+                        trimmed,
+                        self.state.active_category,
+                        &snapshot,
+                        &self.frecency,
+                        max_results,
+                        &mut self.state.results,
+                    );
+                }
+
+                let ctx = QueryCtx {
+                    raw_query: &self.state.query,
+                    trimmed,
+                    active_category: self.state.active_category,
+                    index: &snapshot,
+                    max_results,
+                };
+                let before_plugins = self.state.results.len();
+                self.plugins.query(&ctx, &mut self.state.results);
+                let plugin_added = self.state.results.len().saturating_sub(before_plugins);
+                total += plugin_added;
+
+                self.state.results.sort_by(|a, b| b.score.cmp(&a.score));
+                if self.state.results.len() > max_results {
+                    self.state.results.truncate(max_results);
+                }
+                self.state.total_matches = total;
+
+                let desired_mode = if trimmed.is_empty() && self.state.active_category == Category::All {
+                    UiMode::Compact
+                } else {
+                    UiMode::Search
+                };
+                if self.state.mode != desired_mode {
+                    self.state.mode = desired_mode;
+                    self.renderer.anim.set_target_height(desired_mode.target_height_dp());
+                }
+            }
+        }
+
+        for item in &self.state.results {
+            if let IconRef::ShellPath(path) = &item.icon {
+                self.icons.request(path);
+            }
+        }
+
+        if self.state.selected_index >= self.state.results.len() {
+            self.state.selected_index = 0;
+            self.state.scroll_offset = 0;
+        }
+        self.sync_scroll();
+
+        let elapsed_us = (ticks_to_ms(qpc_now_ticks() - start, self.qpc_freq) * 1000.0) as f32;
+        self.state.query_time_us = elapsed_us;
+        self.frame_tracker.record_query_us(elapsed_us);
+        self.force_dirty = true;
+    }
+
+    fn sync_scroll(&mut self) {
+        if self.state.selected_index < self.state.scroll_offset {
+            self.state.scroll_offset = self.state.selected_index;
+        } else if self.state.selected_index >= self.state.scroll_offset + MAX_VISIBLE_ROWS {
+            self.state.scroll_offset = self.state.selected_index + 1 - MAX_VISIBLE_ROWS;
+        }
+    }
+
+    fn execute_action(&mut self, action: ActionKind) {
+        if self.state.mode == UiMode::MonitorControl {
+            match action {
+                ActionKind::Primary => {
+                    self.plugins.apply_layout(self.state.monitor_status.active_layout);
+                    self.set_toast("Applied window layout");
+                }
+                ActionKind::Adjust(delta) => {
+                    let next = (self.state.monitor_status.brightness + delta * SLIDER_STEP).clamp(0, 100);
+                    self.state.monitor_status.brightness = next;
+                    self.plugins.set_brightness(next);
+                    self.force_dirty = true;
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        if self.state.mode == UiMode::Settings {
+            if let Some(toggle) = self.state.plugin_toggles.get(self.state.selected_index) {
+                let id = toggle.id;
+                let new_val = !toggle.enabled;
+                self.plugins.set_enabled(id, new_val);
+                self.config.enabled_plugins = self.plugins.enabled_plugins().clone();
+                let _ = save_config(&self.config);
+                self.state.plugin_toggles = self.plugins.toggles();
+                self.force_dirty = true;
+            }
+            return;
+        }
+
+        let Some(item) = self.state.results.get(self.state.selected_index).cloned() else {
+            return;
+        };
+
+        let effective_action = if self.state.mode == UiMode::ActionDrawer {
+            item.actions
+                .get(self.state.selected_action)
+                .map(|a| a.kind)
+                .unwrap_or(action)
+        } else {
+            action
+        };
+
+        if item.plugin_id == "apps" {
+            let outcome = match effective_action {
+                ActionKind::Reveal => ExecOutcome::RevealPath(item.id.clone()),
+                ActionKind::CopyPath => ExecOutcome::CopyToClipboard(item.id.clone()),
+                ActionKind::RunElevated => {
+                    let snap = self.indexer.snapshot();
+                    if let Some(entry) = snap.entries.iter().find(|e| e.id == item.id) {
+                        ExecOutcome::Launch {
+                            target: entry.target.clone(),
+                            args: entry.args.clone(),
+                            working_dir: entry.working_dir.clone(),
+                            elevated: true,
+                            aumid: entry.aumid.clone(),
+                        }
+                    } else {
+                        ExecOutcome::Dismiss
+                    }
+                }
+                ActionKind::Pin => {
+                    self.frecency.record_launch(&item.id);
+                    self.set_toast("Boosted ranking");
+                    return;
+                }
+                _ => {
+                    let snap = self.indexer.snapshot();
+                    if let Some(entry) = snap.entries.iter().find(|e| e.id == item.id) {
+                        self.frecency.record_launch(&item.id);
+                        ExecOutcome::Launch {
+                            target: entry.target.clone(),
+                            args: entry.args.clone(),
+                            working_dir: entry.working_dir.clone(),
+                            elevated: false,
+                            aumid: entry.aumid.clone(),
+                        }
+                    } else {
+                        ExecOutcome::Dismiss
+                    }
+                }
+            };
+            self.handle_outcome(outcome);
+            return;
+        }
+
+        let outcome = self.plugins.execute(&item.plugin_id, &item.id, effective_action);
+        self.handle_outcome(outcome);
+    }
+
+    fn handle_outcome(&mut self, outcome: ExecOutcome) {
+        match outcome {
+            ExecOutcome::Dismiss => {
+                clear_hwnd_input(self.hwnd);
+                self.state.query.clear();
+                self.state.caret = 0;
+                self.state.mode = UiMode::Compact;
+                self.begin_hide();
+            }
+            ExecOutcome::KeepOpen { toast } => {
+                if let Some(t) = toast {
+                    self.set_toast(t);
+                }
+                self.state.monitor_status = self.plugins.monitor_snapshot();
+                self.recompute_results();
+            }
+            ExecOutcome::CopyToClipboard(text) => {
+                match copy_text_to_clipboard(Some(self.hwnd), &text) {
+                    Ok(()) => self.set_toast("Copied to clipboard"),
+                    Err(e) => self.set_toast(format!("Copy failed: {e}")),
+                }
+            }
+            ExecOutcome::ConfirmRequired { prompt } => {
+                self.set_toast(prompt);
+            }
+            ExecOutcome::Launch {
+                target,
+                args,
+                working_dir,
+                elevated,
+                aumid,
+            } => {
+                let res = launch_target(
+                    &target,
+                    args.as_deref(),
+                    working_dir.as_deref(),
+                    elevated,
+                    aumid.as_deref(),
+                );
+                match res {
+                    Ok(()) => {
+                        clear_hwnd_input(self.hwnd);
+                        self.state.query.clear();
+                        self.state.caret = 0;
+                        self.state.mode = UiMode::Compact;
+                        self.begin_hide();
+                    }
+                    Err(e) => self.set_toast(format!("Launch failed: {e}")),
+                }
+            }
+            ExecOutcome::RevealPath(path) => {
+                match reveal_in_explorer(&path) {
+                    Ok(()) => self.begin_hide(),
+                    Err(e) => self.set_toast(format!("Reveal failed: {e}")),
+                }
+            }
+            ExecOutcome::SwitchMode(mode) => {
+                self.set_mode(mode);
+            }
+        }
+    }
+
+    fn reload_config(&mut self) {
+        self.config = load_config();
+        self.monitor_profiles = load_monitor_profiles();
+        let is_dark = resolve_is_dark(&self.config);
+        self.state.is_dark = is_dark;
+        self.state.use_acrylic = self.config.use_acrylic;
+        self.plugins.sync_enabled(self.config.enabled_plugins.clone());
+        self.state.plugin_toggles = self.plugins.toggles();
+        self.indexer.update_config(indexer_config_from(&self.config));
+        self.set_toast("Config reloaded");
+    }
+
+    fn drain_ready_icons(&mut self) {
+        self.icon_drain_buf.clear();
+        self.icons.drain_ready(&mut self.icon_drain_buf);
+        if !self.icon_drain_buf.is_empty() {
+            for tile in &self.icon_drain_buf {
+                let _ = self.renderer.upload_icon(&tile.key, tile.width, tile.height, &tile.bgra);
+            }
+            self.force_dirty = true;
+        }
+    }
+
+    fn maybe_clear_toast(&mut self) {
+        if let Some(until) = self.toast_until {
+            if Instant::now() >= until {
+                self.state.toast = None;
+                self.toast_until = None;
+                self.force_dirty = true;
+            }
+        }
+    }
+
+    fn maybe_sample_hud_metrics(&mut self) {
+        if self.state.show_perf_hud && self.last_hud_sample.elapsed() >= Duration::from_millis(250) {
+            let _ = self.sampler.sample();
+            self.last_hud_sample = Instant::now();
+        }
+    }
+
+    fn sync_window_height_if_needed(&mut self) {
+        let target_h_px = (self.renderer.current_animated_height_dp() * self.dpi_scale)
+            .round()
+            .max(64.0) as u32;
+        if target_h_px != self.last_visible_height_px {
+            let w_px = (self.width_dp * self.dpi_scale).round().max(1.0) as u32;
+            self.last_visible_height_px = target_h_px;
+            resize_hwnd_px(self.hwnd, w_px, target_h_px);
+            let _ = self.renderer.resize(w_px, target_h_px, self.dpi_scale);
+        }
+    }
+
+    pub fn shutdown(&mut self) {
+        self.icons.shutdown();
+        self.indexer.shutdown();
+        self.plugins.shutdown();
+        let _ = self.frecency.save_if_dirty();
+    }
+}
+
+impl WindowCallbacks for LumaApp {
+    fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+
+    fn on_command(&mut self, cmd: WindowCommand) {
+        match cmd {
+            WindowCommand::ToggleOverlay => {
+                if is_hwnd_visible(self.hwnd) && !self.renderer.is_closing() {
+                    self.begin_hide();
+                } else {
+                    self.show_overlay();
+                }
+            }
+            WindowCommand::ShowOverlay => self.show_overlay(),
+            WindowCommand::HideOverlay => self.begin_hide(),
+            WindowCommand::FocusLost => {
+                if !self.suppress_auto_hide && is_hwnd_visible(self.hwnd) {
+                    self.begin_hide();
+                }
+            }
+            WindowCommand::QueryChanged(text, caret) => {
+                self.state.query = text;
+                self.state.caret = caret;
+                if self.state.mode == UiMode::ActionDrawer {
+                    self.state.mode = UiMode::Search;
+                }
+                self.recompute_results();
+            }
+            WindowCommand::MoveSelection(delta) => {
+                if self.state.mode == UiMode::ActionDrawer {
+                    let count = self
+                        .state
+                        .results
+                        .get(self.state.selected_index)
+                        .map(|r| r.actions.len())
+                        .unwrap_or(0);
+                    if count > 0 {
+                        let next = (self.state.selected_action as i32 + delta).rem_euclid(count as i32);
+                        self.state.selected_action = next as usize;
+                    }
+                } else if self.state.mode == UiMode::Settings {
+                    let count = self.state.plugin_toggles.len();
+                    if count > 0 {
+                        let next = (self.state.selected_index as i32 + delta).rem_euclid(count as i32);
+                        self.state.selected_index = next as usize;
+                    }
+                } else if !self.state.results.is_empty() {
+                    let count = self.state.results.len() as i32;
+                    let next = (self.state.selected_index as i32 + delta).rem_euclid(count);
+                    self.state.selected_index = next as usize;
+                    self.sync_scroll();
+                    self.renderer.anim.trigger_preview_fade();
+                }
+                self.force_dirty = true;
+            }
+            WindowCommand::AdjustHorizontal(delta) => {
+                if self.state.mode == UiMode::MonitorControl {
+                    let next = (self.state.monitor_status.brightness + delta * SLIDER_STEP).clamp(0, 100);
+                    self.state.monitor_status.brightness = next;
+                    self.plugins.set_brightness(next);
+                    self.force_dirty = true;
+                } else if let Some(item) = self.state.results.get(self.state.selected_index).cloned() {
+                    if let Some(crate::core::InlineControl::Slider { .. }) = item.inline_control {
+                        let out = self.plugins.execute(&item.plugin_id, &item.id, ActionKind::Adjust(delta));
+                        self.handle_outcome(out);
+                    }
+                }
+            }
+            WindowCommand::CycleCategory(delta) => {
+                let pills = Category::PILLS;
+                let cur = pills.iter().position(|c| *c == self.state.active_category).unwrap_or(0);
+                let next = (cur as i32 + delta).rem_euclid(pills.len() as i32) as usize;
+                self.state.active_category = pills[next];
+                self.recompute_results();
+            }
+            WindowCommand::ToggleActionDrawer => {
+                if self.state.mode == UiMode::ActionDrawer {
+                    self.set_mode(UiMode::Search);
+                } else if self
+                    .state
+                    .results
+                    .get(self.state.selected_index)
+                    .map(|r| !r.actions.is_empty())
+                    .unwrap_or(false)
+                {
+                    self.set_mode(UiMode::ActionDrawer);
+                }
+            }
+            WindowCommand::ExecutePrimary => self.execute_action(ActionKind::Primary),
+            WindowCommand::ExecuteElevated => self.execute_action(ActionKind::RunElevated),
+            WindowCommand::ExecuteReveal => self.execute_action(ActionKind::Reveal),
+            WindowCommand::ExecuteCopyPath => self.execute_action(ActionKind::CopyPath),
+            WindowCommand::TogglePerfHud => {
+                self.state.show_perf_hud = !self.state.show_perf_hud;
+                if self.state.show_perf_hud {
+                    let _ = self.sampler.sample();
+                    self.last_hud_sample = Instant::now();
+                }
+                self.force_dirty = true;
+            }
+            WindowCommand::ReloadConfig => self.reload_config(),
+            WindowCommand::ThemeChanged(is_dark) => {
+                if self.config.theme == ThemeMode::System {
+                    self.state.is_dark = is_dark;
+                    self.force_dirty = true;
+                }
+            }
+            WindowCommand::DisplayChanged => {
+                let mon = active_monitor_geometry();
+                self.dpi_scale = mon.dpi_scale.max(1.0);
+                self.frame_tracker.set_target_hz(mon.refresh_hz);
+                self.renderer.set_target_hz(mon.refresh_hz);
+                self.plugins.refresh_monitor();
+                self.force_dirty = true;
+            }
+            WindowCommand::ClipboardUpdated => {
+                self.plugins.on_clipboard_changed(self.hwnd);
+                if self.state.mode == UiMode::Clipboard {
+                    self.recompute_results();
+                }
+            }
+            WindowCommand::Escape => {
+                if matches!(self.state.mode, UiMode::ActionDrawer | UiMode::MonitorControl | UiMode::Settings | UiMode::Clipboard) {
+                    self.set_mode(if self.state.query.is_empty() {
+                        UiMode::Compact
+                    } else {
+                        UiMode::Search
+                    });
+                } else {
+                    self.begin_hide();
+                }
+            }
+            WindowCommand::Quit => {
+                self.shutdown();
+            }
+        }
+    }
+
+    fn on_mouse_move(&mut self, x_dp: f32, y_dp: f32) {
+        if let Some(slider_idx) = self.dragging_slider {
+            if let Some((hit_idx, norm)) = self.hit_layout.hit_monitor_slider(x_dp, y_dp) {
+                if hit_idx == slider_idx {
+                    let val = (norm * 100.0).round() as i32;
+                    match slider_idx {
+                        0 => {
+                            self.state.monitor_status.brightness = val;
+                            self.plugins.set_brightness(val);
+                        }
+                        1 => {
+                            self.state.monitor_status.contrast = val;
+                            self.plugins.set_contrast(val);
+                        }
+                        _ => {
+                            self.state.monitor_status.volume = val;
+                            self.plugins.set_volume(val);
+                        }
+                    }
+                    self.force_dirty = true;
+                }
+            }
+            return;
+        }
+        if let Some(row_idx) = self.hit_layout.hit_result(x_dp, y_dp) {
+            if row_idx != self.state.selected_index {
+                self.state.selected_index = row_idx;
+                self.renderer.anim.trigger_preview_fade();
+                self.force_dirty = true;
+            }
+        }
+    }
+
+    fn on_mouse_down(&mut self, x_dp: f32, y_dp: f32, double: bool) {
+        self.dragging_slider = None;
+        if let Some(cat) = self.hit_layout.hit_category(x_dp, y_dp) {
+            self.state.active_category = cat;
+            if cat == Category::Monitor {
+                self.set_mode(UiMode::MonitorControl);
+            } else {
+                self.set_mode(UiMode::Search);
+                self.recompute_results();
+            }
+            return;
+        }
+        if self.state.mode == UiMode::Settings {
+            if let Some(idx) = self.hit_layout.hit_plugin_toggle(x_dp, y_dp) {
+                self.state.selected_index = idx;
+                self.execute_action(ActionKind::Primary);
+            }
+            return;
+        }
+        if self.state.mode == UiMode::MonitorControl {
+            if let Some((idx, norm)) = self.hit_layout.hit_monitor_slider(x_dp, y_dp) {
+                self.dragging_slider = Some(idx);
+                let val = (norm * 100.0).round() as i32;
+                match idx {
+                    0 => {
+                        self.state.monitor_status.brightness = val;
+                        self.plugins.set_brightness(val);
+                    }
+                    1 => {
+                        self.state.monitor_status.contrast = val;
+                        self.plugins.set_contrast(val);
+                    }
+                    _ => {
+                        self.state.monitor_status.volume = val;
+                        self.plugins.set_volume(val);
+                    }
+                }
+                self.force_dirty = true;
+                return;
+            }
+            for (i, r) in &self.hit_layout.monitor_inputs {
+                if HitLayout::contains(*r, x_dp, y_dp) {
+                    self.state.monitor_status.active_input = *i;
+                    self.plugins.set_input(*i);
+                    self.force_dirty = true;
+                    return;
+                }
+            }
+            for (i, r) in &self.hit_layout.monitor_presets {
+                if HitLayout::contains(*r, x_dp, y_dp) {
+                    self.state.monitor_status.active_preset = *i;
+                    self.plugins.set_preset(*i);
+                    self.force_dirty = true;
+                    return;
+                }
+            }
+            for (i, r) in &self.hit_layout.monitor_layouts {
+                if HitLayout::contains(*r, x_dp, y_dp) {
+                    self.state.monitor_status.active_layout = *i;
+                    self.plugins.apply_layout(*i);
+                    self.set_toast("Layout applied");
+                    return;
+                }
+            }
+            return;
+        }
+        if let Some(action_idx) = self.hit_layout.hit_action(x_dp, y_dp) {
+            self.state.selected_action = action_idx;
+            self.execute_action(ActionKind::Primary);
+            return;
+        }
+        if let Some(row_idx) = self.hit_layout.hit_result(x_dp, y_dp) {
+            self.state.selected_index = row_idx;
+            if double {
+                self.execute_action(ActionKind::Primary);
+            } else {
+                self.force_dirty = true;
+            }
+        }
+    }
+
+    fn on_mouse_wheel(&mut self, delta: i32) {
+        let step = if delta > 0 { -1 } else { 1 };
+        self.on_command(WindowCommand::MoveSelection(step));
+    }
+
+    fn on_app_message(&mut self, msg: u32, wparam: WPARAM, _lparam: LPARAM) {
+        match msg {
+            WM_APP_INDEX_READY => {
+                self.recompute_results();
+            }
+            WM_APP_ICON_READY => {
+                self.drain_ready_icons();
+            }
+            WM_APP_PLUGIN_INVALIDATE => {
+                self.recompute_results();
+            }
+            WM_APP_MONITOR_STATE => {
+                self.state.monitor_status = self.plugins.monitor_snapshot();
+                self.state.status_badge = self.plugins.status_badge();
+                self.force_dirty = true;
+            }
+            WM_APP_SELECT_CATEGORY => {
+                if let Some(&cat) = Category::PILLS.get(wparam.0) {
+                    self.state.active_category = cat;
+                    if cat == Category::Monitor {
+                        self.set_mode(UiMode::MonitorControl);
+                    } else {
+                        self.set_mode(UiMode::Search);
+                        self.recompute_results();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_tick_and_present(&mut self) -> bool {
+        if !is_hwnd_visible(self.hwnd) && !self.renderer.is_animating() {
+            return false;
+        }
+
+        self.maybe_clear_toast();
+        self.maybe_sample_hud_metrics();
+        self.sync_window_height_if_needed();
+
+        let metrics = self.sampler.last();
+        let snap = self.frame_tracker.snapshot(&metrics);
+        self.frame_tracker.copy_sparkline(&mut self.sparkline_buf);
+
+        let still_animating = self.renderer.render_frame(
+            &self.state,
+            &snap,
+            &self.sparkline_buf,
+            &mut self.hit_layout,
+        );
+        self.frame_tracker.mark_frame_presented();
+        self.force_dirty = false;
+
+        if self.renderer.is_closing() && !still_animating {
+            self.finish_hide();
+            return false;
+        }
+        if !still_animating {
+            self.frame_tracker.pause_idle();
+        }
+        still_animating || self.force_dirty || self.state.show_perf_hud
+    }
+
+    fn on_resize(&mut self, width_px: u32, height_px: u32, dpi_scale: f32) {
+        self.dpi_scale = dpi_scale.max(1.0);
+        let _ = self.renderer.resize(width_px, height_px, self.dpi_scale);
+        self.force_dirty = true;
+    }
+}
+
+fn resolve_is_dark(cfg: &AppConfig) -> bool {
+    match cfg.theme {
+        ThemeMode::System => system_is_dark(),
+        ThemeMode::Dark => true,
+        ThemeMode::Light => false,
+    }
+}
+
+fn indexer_config_from(cfg: &AppConfig) -> IndexerConfig {
+    IndexerConfig {
+        path_bins: PathScanConfig {
+            custom_dirs: cfg.custom_exe_dirs.iter().map(PathBuf::from).collect(),
+            include_path_env: cfg.scan_path_bins,
+            max_entries: 400,
+            max_per_dir: 120,
+        },
+    }
+}
+
+/// Interactive desktop application entry point.
+pub fn run_interactive(start_with_perf_hud: bool) {
+    enable_per_monitor_dpi_v2();
+    let Some(_instance_guard) = acquire_single_instance() else {
+        return;
+    };
+
+    let config = load_config();
+    let profiles = load_monitor_profiles();
+    let is_dark = resolve_is_dark(&config);
+
+    let Ok(mut host) = WindowHost::create(is_dark, config.use_acrylic) else {
+        return;
+    };
+    let Ok(mut app) = LumaApp::new(&mut host, config, profiles, start_with_perf_hud, false) else {
+        return;
+    };
+
+    // Show immediately on first launch so users get instant visual feedback.
+    app.show_overlay();
+    host.run_event_loop(&mut app);
+    app.shutdown();
+}
+
+/// Automated Day-0 performance smoke test (`luma.exe --perf-smoke --out <json>`).
+///
+/// Creates the real Win32 + Direct2D/DirectComposition window (probe-only monitor,
+/// ZERO DDC/CI writes), renders 120 real animated frames, benchmarks 2,000-item
+/// fuzzy matching, measures 2 s settled idle CPU%, and writes JSON telemetry.
+pub fn run_perf_smoke(out_path: &str) {
+    enable_per_monitor_dpi_v2();
+
+    let mut config = AppConfig::default();
+    config.enabled_plugins.monitor = false; // Zero I2C side-effects during perf smoke
+    config.enabled_plugins.files = false;   // Keep smoke deterministic across machines
+    let profiles = load_monitor_profiles();
+    let is_dark = resolve_is_dark(&config);
+
+    let Ok(mut host) = WindowHost::create(is_dark, false) else {
+        return;
+    };
+    host.set_suppress_focus_hide(true);
+    let Ok(mut app) = LumaApp::new(&mut host, config, profiles, true, true) else {
+        return;
+    };
+    app.suppress_auto_hide = true;
+    set_suppress_focus_hide_hwnd(host.hwnd(), true);
+
+    // 1. Measure cold wake-to-first-frame latency
+    app.show_overlay();
+    let _ = app.on_tick_and_present();
+
+    // 2. Benchmark fuzzy search over 2,000 synthetic apps (reused matcher buffers)
+    let synth = build_synthetic_index(2_000);
+    let frec = FrecencyStore::in_memory();
+    let mut matcher = FuzzyMatcher::new();
+    let mut buf = Vec::with_capacity(16);
+    let queries = ["vs", "brave", "term", "dell", "calc", "audio", "spot", "dock"];
+    let q_start = qpc_now_ticks();
+    for _ in 0..5 {
+        for q in &queries {
+            buf.clear();
+            let _ = matcher.match_apps(q, &synth, &frec, 8, &mut buf);
+        }
+    }
+    let avg_query_us = (ticks_to_ms(qpc_now_ticks() - q_start, app.qpc_freq) * 1000.0
+        / (queries.len() * 5) as f64) as f32;
+    app.frame_tracker.record_query_us(avg_query_us);
+
+    // Populate a rich search state with real results for the 120-frame animation run
+    set_hwnd_input(host.hwnd(), "br");
+    app.state.query = "br".to_string();
+    app.state.caret = 2;
+    app.state.mode = UiMode::Search;
+    app.state.results = buf.clone();
+    app.state.total_matches = 120;
+    app.renderer.anim.set_target_height(UiMode::Search.target_height_dp());
+    app.renderer.anim.trigger_preview_fade();
+
+    // 3. Render 120 real Direct2D frames exercising springs + glass + Perf HUD
+    app.frame_tracker.reset_jank();
+    let mut perf_buf = [0.0f32; SPARKLINE_LEN];
+    for i in 0..120usize {
+        if i % 18 == 0 && !app.state.results.is_empty() {
+            app.state.selected_index = (app.state.selected_index + 1) % app.state.results.len();
+            app.renderer.anim.trigger_preview_fade();
+        }
+        let metrics = app.sampler.last();
+        let snap = app.frame_tracker.snapshot(&metrics);
+        app.frame_tracker.copy_sparkline(&mut perf_buf);
+        app.renderer.draw_synthetic_perf_frame(&app.state, &snap, &perf_buf);
+        app.frame_tracker.mark_frame_presented();
+    }
+
+    // 4. Hide and measure true settled idle CPU% over 2 seconds (no ticking)
+    app.finish_hide();
+    let _ = app.sampler.sample(); // reset baseline
+    std::thread::sleep(Duration::from_secs(2));
+    let idle_metrics = app.sampler.sample();
+
+    let exe_bytes = std::env::current_exe()
+        .and_then(|p| std::fs::metadata(p))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let final_snap = app.frame_tracker.snapshot(&idle_metrics);
+    let json = snapshot_to_json(&final_snap, exe_bytes, synth.entries.len(), idle_metrics.cpu_percent);
+    if let Some(parent) = std::path::Path::new(out_path).parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(out_path, json);
+    app.shutdown();
+}

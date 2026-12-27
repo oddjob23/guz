@@ -1,0 +1,901 @@
+//! Win32 captionless overlay window, DWM backdrop, hotkey, tray, IME, and zero-CPU event loop.
+
+pub mod backdrop;
+pub mod hotkey;
+pub mod ime;
+pub mod theme;
+pub mod tray;
+
+pub use backdrop::{
+    MonitorInfo, active_monitor_geometry, apply_backdrop, dpi_scale_for_hwnd,
+    enable_per_monitor_dpi_v2, monitor_geometry_for_hwnd,
+};
+pub use hotkey::{DEFAULT_HOTKEY_SPEC, HOTKEY_ID, HotkeyManager, HotkeyRegistration, parse_hotkey};
+pub use ime::{TextInputState, read_clipboard_text};
+pub use theme::{current_theme_tokens, is_immersive_color_set_change, system_is_dark, tokens_for_dark};
+pub use tray::{TrayAction, TrayIcon, WM_APP_TRAY_ICON};
+
+use crate::core::{UiMode, WindowCommand, WM_APP_TOGGLE_OVERLAY};
+use std::cell::{Cell, RefCell};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT,
+    RECT, WPARAM,
+};
+use windows::Win32::Graphics::Gdi::{HBRUSH, ValidateRect};
+use windows::Win32::System::DataExchange::{
+    AddClipboardFormatListener, RemoveClipboardFormatListener,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, SetFocus, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME,
+    VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW,
+    GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW, IsWindow,
+    IsWindowVisible, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+    WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_HOTKEY, WM_IME_COMPOSITION, WM_KEYDOWN,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_MOUSEMOVE, WM_NCCALCSIZE, WM_PAINT,
+    WM_QUIT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WNDCLASSEXW,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+};
+use windows::core::{PCWSTR, w};
+
+pub const WINDOW_CLASS_NAME: PCWSTR = w!("LumaLauncherWindow");
+pub const WINDOW_TITLE: PCWSTR = w!("Luma");
+pub const DEFAULT_WIDTH_DP: f32 = 680.0;
+
+/// Emitted through `on_app_message` for `Ctrl+1..6` pill jumps (`wparam.0` = 0..5).
+pub const WM_APP_SELECT_CATEGORY: u32 = 0x8011;
+/// Posted internally to wake the blocking `GetMessageW` idle loop.
+pub const WM_APP_WAKE: u32 = 0x8012;
+
+/// Acquires the single-instance mutex (`Local\LumaLauncherSingleInstance`).
+/// If another instance is already running, posts `WM_APP_TOGGLE_OVERLAY` to it and returns `None`.
+pub fn acquire_single_instance() -> Option<HANDLE> {
+    let handle = unsafe { CreateMutexW(None, false, w!("Local\\LumaLauncherSingleInstance")).ok()? };
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        if let Ok(existing) = unsafe { FindWindowW(WINDOW_CLASS_NAME, WINDOW_TITLE) } {
+            unsafe {
+                let _ = PostMessageW(Some(existing), WM_APP_TOGGLE_OVERLAY, WPARAM(0), LPARAM(0));
+            }
+        }
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        return None;
+    }
+    Some(handle)
+}
+
+/// Registers `hwnd` to receive `WM_CLIPBOARDUPDATE` messages.
+pub fn register_clipboard_listener(hwnd: HWND) -> bool {
+    unsafe { AddClipboardFormatListener(hwnd).is_ok() }
+}
+
+/// Unregisters `hwnd` from `WM_CLIPBOARDUPDATE` notifications.
+pub fn unregister_clipboard_listener(hwnd: HWND) {
+    unsafe {
+        let _ = RemoveClipboardFormatListener(hwnd);
+    }
+}
+
+/// Shows, sizes, and centers `hwnd` in the upper third of the active cursor monitor.
+pub fn show_hwnd_at_cursor(hwnd: HWND, width_dp: f32, height_dp: f32) {
+    let mon = active_monitor_geometry();
+    let width_px = mon.dp_to_px(width_dp);
+    let height_px = mon.dp_to_px(height_dp);
+    let (x, y) = mon.center_upper_third_origin(width_px, height_px);
+    if let Some(state) = unsafe { host_state(hwnd) } {
+        state.dpi_scale.set(mon.dpi_scale);
+        state.wake_anim.set(true);
+    }
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            x,
+            y,
+            width_px,
+            height_px,
+            SWP_SHOWWINDOW,
+        );
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(Some(hwnd));
+    }
+}
+
+/// Resizes `hwnd` in physical pixels without moving or changing Z-order.
+pub fn resize_hwnd_px(hwnd: HWND, width_px: u32, height_px: u32) {
+    let w = width_px.max(1) as i32;
+    let h = height_px.max(1) as i32;
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            w,
+            h,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// Hides `hwnd`.
+pub fn hide_hwnd(hwnd: HWND) {
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+}
+
+/// Returns whether `hwnd` is currently visible.
+#[inline]
+pub fn is_hwnd_visible(hwnd: HWND) -> bool {
+    unsafe { IsWindowVisible(hwnd).as_bool() }
+}
+
+/// Posts a lightweight wakeup message so a blocking `GetMessageW` loop renders a frame.
+pub fn wake_message_loop_hwnd(hwnd: HWND) {
+    if let Some(state) = unsafe { host_state(hwnd) } {
+        state.wake_anim.set(true);
+    }
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), WM_APP_WAKE, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// Sets whether `WM_ACTIVATE(WA_INACTIVE)` hides/dismisses the overlay (used for menus/smoke tests).
+pub fn set_suppress_focus_hide_hwnd(hwnd: HWND, suppress: bool) {
+    if let Some(state) = unsafe { host_state(hwnd) } {
+        state.suppress_focus_hide.set(suppress);
+    }
+}
+
+/// Controls whether plain `Left`/`Right` emit `AdjustHorizontal` even when the query is non-empty.
+pub fn set_prefer_horizontal_adjust_hwnd(hwnd: HWND, prefer: bool) {
+    if let Some(state) = unsafe { host_state(hwnd) } {
+        state.prefer_horizontal_adjust.set(prefer);
+    }
+}
+
+/// Programmatically replaces the text input buffer (e.g. clearing on overlay hide).
+pub fn set_hwnd_input(hwnd: HWND, text: &str) {
+    if let Some(state) = unsafe { host_state(hwnd) } {
+        state.input.borrow_mut().set_text(text);
+    }
+}
+
+/// Clears the text input buffer.
+pub fn clear_hwnd_input(hwnd: HWND) {
+    if let Some(state) = unsafe { host_state(hwnd) } {
+        state.input.borrow_mut().clear();
+    }
+}
+
+/// Application callback interface driven by `WindowHost::run_event_loop`.
+pub trait WindowCallbacks {
+    fn hwnd(&self) -> HWND;
+    fn on_command(&mut self, cmd: WindowCommand);
+    fn on_mouse_move(&mut self, x_dp: f32, y_dp: f32);
+    fn on_mouse_down(&mut self, x_dp: f32, y_dp: f32, double: bool);
+    fn on_mouse_wheel(&mut self, delta: i32);
+    fn on_app_message(&mut self, msg: u32, wparam: WPARAM, lparam: LPARAM);
+    /// Renders if needed and returns `true` while animating, `false` when settled (0% idle CPU).
+    fn on_tick_and_present(&mut self) -> bool;
+    fn on_resize(&mut self, width_px: u32, height_px: u32, dpi_scale: f32);
+}
+
+/// Queued events drained outside `wndproc` to guarantee zero `&mut` re-entrancy aliasing.
+enum PendingEvent {
+    Command(WindowCommand),
+    MouseMove(f32, f32),
+    MouseDown(f32, f32, bool),
+    MouseWheel(i32),
+    AppMessage(u32, WPARAM, LPARAM),
+    Resize(u32, u32, f32),
+    OpenTrayMenu,
+}
+
+struct HostState {
+    dpi_scale: Cell<f32>,
+    is_dark: Cell<bool>,
+    use_acrylic: Cell<bool>,
+    suppress_focus_hide: Cell<bool>,
+    prefer_horizontal_adjust: Cell<bool>,
+    wake_anim: Cell<bool>,
+    quit_requested: Cell<bool>,
+    input: RefCell<TextInputState>,
+    pending: RefCell<Vec<PendingEvent>>,
+}
+
+impl HostState {
+    fn new(dpi_scale: f32, is_dark: bool, use_acrylic: bool) -> Self {
+        Self {
+            dpi_scale: Cell::new(dpi_scale),
+            is_dark: Cell::new(is_dark),
+            use_acrylic: Cell::new(use_acrylic),
+            suppress_focus_hide: Cell::new(false),
+            prefer_horizontal_adjust: Cell::new(false),
+            wake_anim: Cell::new(false),
+            quit_requested: Cell::new(false),
+            input: RefCell::new(TextInputState::new()),
+            pending: RefCell::new(Vec::with_capacity(32)),
+        }
+    }
+
+    #[inline]
+    fn push(&self, ev: PendingEvent) {
+        self.wake_anim.set(true);
+        let mut q = self.pending.borrow_mut();
+        if let PendingEvent::MouseMove(..) = ev {
+            if let Some(last @ PendingEvent::MouseMove(..)) = q.last_mut() {
+                *last = ev;
+                return;
+            }
+        }
+        q.push(ev);
+    }
+
+    #[inline]
+    fn push_query_changed(&self) {
+        let (text, caret_utf16) = {
+            let input = self.input.borrow();
+            (input.text().to_owned(), input.caret_utf16())
+        };
+        self.push(PendingEvent::Command(WindowCommand::QueryChanged(
+            text,
+            caret_utf16,
+        )));
+    }
+}
+
+/// Owns the Win32 overlay `HWND`, global hotkey, tray icon, and clipboard registration.
+pub struct WindowHost {
+    hwnd: HWND,
+    state_ptr: *mut HostState,
+    hotkey: HotkeyManager,
+    tray: Option<TrayIcon>,
+    clipboard_listener: bool,
+}
+
+impl WindowHost {
+    /// Creates the hidden captionless `WS_POPUP` overlay window and initializes backdrop/tray.
+    pub fn create(is_dark: bool, use_acrylic: bool) -> windows::core::Result<Self> {
+        let hinstance: HINSTANCE = unsafe { GetModuleHandleW(PCWSTR::null())?.into() };
+        register_window_class(hinstance);
+
+        let mon = active_monitor_geometry();
+        let width_px = mon.dp_to_px(DEFAULT_WIDTH_DP);
+        let height_px = mon.dp_to_px(UiMode::Compact.target_height_dp());
+        let (x, y) = mon.center_upper_third_origin(width_px, height_px);
+
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                WINDOW_CLASS_NAME,
+                WINDOW_TITLE,
+                WS_POPUP,
+                x,
+                y,
+                width_px,
+                height_px,
+                None,
+                None,
+                Some(hinstance),
+                None,
+            )?
+        };
+
+        let dpi_scale = dpi_scale_for_hwnd(hwnd);
+        let state_ptr = Box::into_raw(Box::new(HostState::new(dpi_scale, is_dark, use_acrylic)));
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+        }
+
+        apply_backdrop(hwnd, is_dark, use_acrylic);
+        let clipboard_listener = register_clipboard_listener(hwnd);
+        let hotkey = HotkeyManager::new(hwnd);
+        let tray = Some(TrayIcon::new(hwnd, "Luma"));
+
+        Ok(Self {
+            hwnd,
+            state_ptr,
+            hotkey,
+            tray,
+            clipboard_listener,
+        })
+    }
+
+    #[inline]
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+
+    #[inline]
+    pub fn dpi_scale(&self) -> f32 {
+        unsafe { (*self.state_ptr).dpi_scale.get() }
+    }
+
+    #[inline]
+    pub fn hotkey(&self) -> &HotkeyManager {
+        &self.hotkey
+    }
+
+    #[inline]
+    pub fn hotkey_mut(&mut self) -> &mut HotkeyManager {
+        &mut self.hotkey
+    }
+
+    #[inline]
+    pub fn tray(&self) -> Option<&TrayIcon> {
+        self.tray.as_ref()
+    }
+
+    pub fn set_backdrop(&self, is_dark: bool, use_acrylic: bool) {
+        unsafe {
+            (*self.state_ptr).is_dark.set(is_dark);
+            (*self.state_ptr).use_acrylic.set(use_acrylic);
+        }
+        apply_backdrop(self.hwnd, is_dark, use_acrylic);
+    }
+
+    pub fn set_suppress_focus_hide(&self, suppress: bool) {
+        unsafe {
+            (*self.state_ptr).suppress_focus_hide.set(suppress);
+        }
+    }
+
+    pub fn suppress_focus_hide(&self) -> bool {
+        unsafe { (*self.state_ptr).suppress_focus_hide.get() }
+    }
+
+    pub fn clear_input(&self) {
+        unsafe {
+            (*self.state_ptr).input.borrow_mut().clear();
+        }
+    }
+
+    pub fn show_at_cursor(&self, width_dp: f32, height_dp: f32) {
+        show_hwnd_at_cursor(self.hwnd, width_dp, height_dp);
+    }
+
+    pub fn resize_height_px(&self, width_px: u32, height_px: u32) {
+        resize_hwnd_px(self.hwnd, width_px, height_px);
+    }
+
+    pub fn hide(&self) {
+        hide_hwnd(self.hwnd);
+    }
+
+    #[inline]
+    pub fn is_visible(&self) -> bool {
+        is_hwnd_visible(self.hwnd)
+    }
+
+    pub fn wake_message_loop(&self) {
+        wake_message_loop_hwnd(self.hwnd);
+    }
+
+    /// Runs the zero-CPU idle message loop: blocks in `GetMessageW` when settled,
+    /// drains with `PeekMessageW` and ticks every frame while animating.
+    pub fn run_event_loop(&self, callbacks: &mut impl WindowCallbacks) {
+        let state = unsafe { &*self.state_ptr };
+        let mut animating = callbacks.on_tick_and_present();
+
+        while !state.quit_requested.get() {
+            let mut msg = MSG::default();
+            if animating {
+                while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() } {
+                    if msg.message == WM_QUIT {
+                        state.quit_requested.set(true);
+                        break;
+                    }
+                    unsafe {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+                self.drain_pending(state, callbacks);
+                if state.quit_requested.get() {
+                    break;
+                }
+                let _ = state.wake_anim.replace(false);
+                animating = callbacks.on_tick_and_present();
+            } else {
+                let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+                if ret.0 <= 0 {
+                    break;
+                }
+                unsafe {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() } {
+                    if msg.message == WM_QUIT {
+                        state.quit_requested.set(true);
+                        break;
+                    }
+                    unsafe {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+                self.drain_pending(state, callbacks);
+                if state.quit_requested.get() {
+                    break;
+                }
+                if state.wake_anim.replace(false) {
+                    animating = callbacks.on_tick_and_present();
+                }
+            }
+        }
+    }
+
+    fn drain_pending(&self, state: &HostState, callbacks: &mut impl WindowCallbacks) {
+        let mut batch = Vec::new();
+        loop {
+            {
+                let mut q = state.pending.borrow_mut();
+                if q.is_empty() {
+                    break;
+                }
+                std::mem::swap(&mut batch, &mut *q);
+            }
+            for ev in batch.drain(..) {
+                match ev {
+                    PendingEvent::Command(cmd) => {
+                        let is_quit = cmd == WindowCommand::Quit;
+                        callbacks.on_command(cmd);
+                        if is_quit {
+                            state.quit_requested.set(true);
+                        }
+                    }
+                    PendingEvent::MouseMove(x, y) => callbacks.on_mouse_move(x, y),
+                    PendingEvent::MouseDown(x, y, dbl) => callbacks.on_mouse_down(x, y, dbl),
+                    PendingEvent::MouseWheel(delta) => callbacks.on_mouse_wheel(delta),
+                    PendingEvent::AppMessage(msg, wp, lp) => {
+                        callbacks.on_app_message(msg, wp, lp);
+                    }
+                    PendingEvent::Resize(w, h, scale) => callbacks.on_resize(w, h, scale),
+                    PendingEvent::OpenTrayMenu => {
+                        if let Some(tray) = &self.tray {
+                            let prev = state.suppress_focus_hide.replace(true);
+                            let action = tray.show_context_menu();
+                            state.suppress_focus_hide.set(prev);
+                            if let Some(act) = action {
+                                let cmd = match act {
+                                    TrayAction::Open => WindowCommand::ShowOverlay,
+                                    TrayAction::TogglePerfHud => WindowCommand::TogglePerfHud,
+                                    TrayAction::ReloadConfig => WindowCommand::ReloadConfig,
+                                    TrayAction::Quit => WindowCommand::Quit,
+                                };
+                                let is_quit = cmd == WindowCommand::Quit;
+                                callbacks.on_command(cmd);
+                                if is_quit {
+                                    state.quit_requested.set(true);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Drop for WindowHost {
+    fn drop(&mut self) {
+        self.hotkey.unregister();
+        self.tray.take();
+        if self.clipboard_listener {
+            unregister_clipboard_listener(self.hwnd);
+            self.clipboard_listener = false;
+        }
+        if unsafe { IsWindow(Some(self.hwnd)).as_bool() } {
+            unsafe {
+                SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+        if !self.state_ptr.is_null() {
+            unsafe {
+                drop(Box::from_raw(self.state_ptr));
+            }
+            self.state_ptr = std::ptr::null_mut();
+        }
+    }
+}
+
+fn register_window_class(hinstance: HINSTANCE) {
+    let cursor = unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() };
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        style: CS_DBLCLKS,
+        lpfnWndProc: Some(wndproc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: hinstance,
+        hIcon: Default::default(),
+        hCursor: cursor,
+        hbrBackground: HBRUSH::default(),
+        lpszMenuName: PCWSTR::null(),
+        lpszClassName: WINDOW_CLASS_NAME,
+        hIconSm: Default::default(),
+    };
+    unsafe {
+        let _ = RegisterClassExW(&wc);
+    }
+}
+
+unsafe fn host_state<'a>(hwnd: HWND) -> Option<&'a HostState> {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const HostState };
+    if ptr.is_null() {
+        None
+    } else {
+        unsafe { Some(&*ptr) }
+    }
+}
+
+#[inline]
+fn key_down(vk: u16) -> bool {
+    unsafe { (GetKeyState(vk as i32) as u16 & 0x8000) != 0 }
+}
+
+#[inline]
+fn lparam_point_dp(lparam: LPARAM, dpi_scale: f32) -> (f32, f32) {
+    let x_px = (lparam.0 & 0xFFFF) as i16 as f32;
+    let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+    let s = if dpi_scale > 0.01 { dpi_scale } else { 1.0 };
+    (x_px / s, y_px / s)
+}
+
+unsafe extern "system" fn wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_NCCALCSIZE => return LRESULT(0),
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_PAINT => {
+            unsafe {
+                let _ = ValidateRect(Some(hwnd), None);
+            }
+            return LRESULT(0);
+        }
+        WM_DESTROY => {
+            unsafe {
+                PostQuitMessage(0);
+            }
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+
+    let Some(state) = (unsafe { host_state(hwnd) }) else {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    };
+
+    match msg {
+        WM_CLOSE => {
+            state.push(PendingEvent::Command(WindowCommand::HideOverlay));
+            LRESULT(0)
+        }
+        WM_ACTIVATE => {
+            let active_flag = (wparam.0 & 0xFFFF) as u32;
+            if active_flag == WA_INACTIVE && !state.suppress_focus_hide.get() {
+                state.push(PendingEvent::Command(WindowCommand::FocusLost));
+            }
+            LRESULT(0)
+        }
+        WM_HOTKEY => {
+            if wparam.0 as i32 == HOTKEY_ID {
+                state.push(PendingEvent::Command(WindowCommand::ToggleOverlay));
+            }
+            LRESULT(0)
+        }
+        WM_APP_TOGGLE_OVERLAY => {
+            state.push(PendingEvent::Command(WindowCommand::ToggleOverlay));
+            LRESULT(0)
+        }
+        WM_APP_WAKE => {
+            state.wake_anim.set(true);
+            LRESULT(0)
+        }
+        WM_APP_TRAY_ICON => {
+            let ev = (lparam.0 & 0xFFFF) as u32;
+            if ev == windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONUP
+                || ev == WM_LBUTTONDBLCLK
+            {
+                state.push(PendingEvent::Command(WindowCommand::ToggleOverlay));
+            } else if ev == WM_RBUTTONUP
+                || ev == windows::Win32::UI::WindowsAndMessaging::WM_CONTEXTMENU
+            {
+                state.push(PendingEvent::OpenTrayMenu);
+            }
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            if is_immersive_color_set_change(lparam) {
+                let dark = system_is_dark();
+                if dark != state.is_dark.get() {
+                    state.is_dark.set(dark);
+                    apply_backdrop(hwnd, dark, state.use_acrylic.get());
+                }
+                state.push(PendingEvent::Command(WindowCommand::ThemeChanged(dark)));
+            }
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE => {
+            state.push(PendingEvent::Command(WindowCommand::DisplayChanged));
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            let new_dpi = (wparam.0 & 0xFFFF) as u32;
+            let scale = if new_dpi >= 48 {
+                new_dpi as f32 / 96.0
+            } else {
+                1.0
+            };
+            state.dpi_scale.set(scale);
+            if lparam.0 != 0 {
+                let suggested = unsafe { &*(lparam.0 as *const RECT) };
+                unsafe {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        suggested.left,
+                        suggested.top,
+                        suggested.right - suggested.left,
+                        suggested.bottom - suggested.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+            state.push(PendingEvent::Command(WindowCommand::DisplayChanged));
+            LRESULT(0)
+        }
+        WM_SIZE => {
+            let w = (lparam.0 & 0xFFFF) as u32;
+            let h = ((lparam.0 >> 16) & 0xFFFF) as u32;
+            if w > 0 && h > 0 {
+                state.push(PendingEvent::Resize(w, h, state.dpi_scale.get()));
+            }
+            LRESULT(0)
+        }
+        WM_CLIPBOARDUPDATE => {
+            state.push(PendingEvent::Command(WindowCommand::ClipboardUpdated));
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let (x, y) = lparam_point_dp(lparam, state.dpi_scale.get());
+            state.push(PendingEvent::MouseMove(x, y));
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let (x, y) = lparam_point_dp(lparam, state.dpi_scale.get());
+            state.push(PendingEvent::MouseDown(x, y, false));
+            LRESULT(0)
+        }
+        WM_LBUTTONDBLCLK => {
+            let (x, y) = lparam_point_dp(lparam, state.dpi_scale.get());
+            state.push(PendingEvent::MouseDown(x, y, true));
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            state.push(PendingEvent::MouseWheel(delta));
+            LRESULT(0)
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let vk = (wparam.0 & 0xFFFF) as u16;
+            let ctrl = key_down(VK_CONTROL.0);
+            let shift = key_down(VK_SHIFT.0);
+            let alt = key_down(VK_MENU.0);
+
+            if handle_key(hwnd, state, vk, ctrl, shift, alt) {
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_SYSCHAR => {
+            // Suppress system beep when Alt shortcuts are handled directly.
+            LRESULT(0)
+        }
+        WM_CHAR => {
+            let ctrl = key_down(VK_CONTROL.0);
+            let alt = key_down(VK_MENU.0);
+            // Skip plain Ctrl+<key> control codes while keeping AltGr (Ctrl+Alt) printable chars.
+            if !(ctrl && !alt) && state.input.borrow_mut().handle_wm_char(wparam) {
+                state.push_query_changed();
+            }
+            LRESULT(0)
+        }
+        WM_IME_COMPOSITION => {
+            if state
+                .input
+                .borrow_mut()
+                .handle_ime_composition(hwnd, lparam)
+            {
+                state.push_query_changed();
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        m if m >= WM_APP => {
+            state.push(PendingEvent::AppMessage(m, wparam, lparam));
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+fn handle_key(hwnd: HWND, state: &HostState, vk: u16, ctrl: bool, shift: bool, alt: bool) -> bool {
+    const VK_1: u16 = b'1' as u16;
+    const VK_6: u16 = b'6' as u16;
+    const VK_C: u16 = b'C' as u16;
+    const VK_O: u16 = b'O' as u16;
+    const VK_P: u16 = b'P' as u16;
+    const VK_V: u16 = b'V' as u16;
+
+    if ctrl && shift {
+        match vk {
+            x if x == VK_RETURN.0 => {
+                state.push(PendingEvent::Command(WindowCommand::ExecuteElevated));
+                return true;
+            }
+            VK_C => {
+                state.push(PendingEvent::Command(WindowCommand::ExecuteCopyPath));
+                return true;
+            }
+            VK_P => {
+                state.push(PendingEvent::Command(WindowCommand::TogglePerfHud));
+                return true;
+            }
+            x if x == VK_TAB.0 => {
+                state.push(PendingEvent::Command(WindowCommand::CycleCategory(-1)));
+                return true;
+            }
+            _ => {}
+        }
+    }
+
+    if ctrl && !alt {
+        match vk {
+            VK_O => {
+                state.push(PendingEvent::Command(WindowCommand::ExecuteReveal));
+                return true;
+            }
+            VK_V => {
+                if state.input.borrow_mut().paste_from_clipboard(hwnd) {
+                    state.push_query_changed();
+                }
+                return true;
+            }
+            x if x == VK_BACK.0 => {
+                if state.input.borrow_mut().delete_word_back() {
+                    state.push_query_changed();
+                }
+                return true;
+            }
+            x if x == VK_TAB.0 => {
+                state.push(PendingEvent::Command(WindowCommand::CycleCategory(1)));
+                return true;
+            }
+            VK_1..=VK_6 => {
+                let idx = (vk - VK_1) as usize;
+                state.push(PendingEvent::AppMessage(
+                    WM_APP_SELECT_CATEGORY,
+                    WPARAM(idx),
+                    LPARAM(0),
+                ));
+                return true;
+            }
+            x if x == VK_LEFT.0 => {
+                state.push(PendingEvent::Command(WindowCommand::AdjustHorizontal(-1)));
+                return true;
+            }
+            x if x == VK_RIGHT.0 => {
+                state.push(PendingEvent::Command(WindowCommand::AdjustHorizontal(1)));
+                return true;
+            }
+            _ => {}
+        }
+    }
+
+    if alt && !ctrl {
+        match vk {
+            x if x == VK_LEFT.0 => {
+                state.push(PendingEvent::Command(WindowCommand::AdjustHorizontal(-1)));
+                return true;
+            }
+            x if x == VK_RIGHT.0 => {
+                state.push(PendingEvent::Command(WindowCommand::AdjustHorizontal(1)));
+                return true;
+            }
+            _ => {}
+        }
+    }
+
+    match vk {
+        x if x == VK_ESCAPE.0 => {
+            state.push(PendingEvent::Command(WindowCommand::Escape));
+            true
+        }
+        x if x == VK_TAB.0 => {
+            state.push(PendingEvent::Command(WindowCommand::ToggleActionDrawer));
+            true
+        }
+        x if x == VK_UP.0 => {
+            state.push(PendingEvent::Command(WindowCommand::MoveSelection(-1)));
+            true
+        }
+        x if x == VK_DOWN.0 => {
+            state.push(PendingEvent::Command(WindowCommand::MoveSelection(1)));
+            true
+        }
+        x if x == VK_PRIOR.0 => {
+            state.push(PendingEvent::Command(WindowCommand::MoveSelection(-5)));
+            true
+        }
+        x if x == VK_NEXT.0 => {
+            state.push(PendingEvent::Command(WindowCommand::MoveSelection(5)));
+            true
+        }
+        x if x == VK_RETURN.0 => {
+            state.push(PendingEvent::Command(WindowCommand::ExecutePrimary));
+            true
+        }
+        x if x == VK_BACK.0 => {
+            if state.input.borrow_mut().backspace() {
+                state.push_query_changed();
+            }
+            true
+        }
+        x if x == VK_DELETE.0 => {
+            if state.input.borrow_mut().delete_forward() {
+                state.push_query_changed();
+            }
+            true
+        }
+        x if x == VK_HOME.0 => {
+            if state.input.borrow_mut().move_home() {
+                state.push_query_changed();
+            }
+            true
+        }
+        x if x == VK_END.0 => {
+            if state.input.borrow_mut().move_end() {
+                state.push_query_changed();
+            }
+            true
+        }
+        x if x == VK_LEFT.0 => {
+            let prefer_adjust = state.prefer_horizontal_adjust.get()
+                || state.input.borrow().is_empty();
+            if prefer_adjust {
+                state.push(PendingEvent::Command(WindowCommand::AdjustHorizontal(-1)));
+            } else if state.input.borrow_mut().move_left() {
+                state.push_query_changed();
+            }
+            true
+        }
+        x if x == VK_RIGHT.0 => {
+            let prefer_adjust = state.prefer_horizontal_adjust.get()
+                || state.input.borrow().is_empty();
+            if prefer_adjust {
+                state.push(PendingEvent::Command(WindowCommand::AdjustHorizontal(1)));
+            } else if state.input.borrow_mut().move_right() {
+                state.push_query_changed();
+            }
+            true
+        }
+        _ => false,
+    }
+}
