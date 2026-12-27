@@ -75,22 +75,7 @@ pub fn draw_perf_hud(
     width_dp: f32,
     height_dp: f32,
 ) {
-    let hud_w = 236.0f32.min((width_dp - 28.0).max(160.0));
     let compact = height_dp < 190.0;
-    let hud_h = if compact { 82.0 } else { 114.0 };
-    let x = (width_dp - hud_w - 14.0).max(12.0);
-    let y = if compact {
-        ((height_dp - hud_h) * 0.5).max(8.0)
-    } else {
-        66.0
-    };
-    let rect = D2D_RECT_F {
-        left: x,
-        top: y,
-        right: x + hud_w,
-        bottom: y + hud_h,
-    };
-
     let rt: &ID2D1RenderTarget = dc;
     let bg = if tokens.is_dark {
         Color::rgba(13, 17, 25, 0.90)
@@ -101,6 +86,85 @@ pub fn draw_perf_hud(
         Color::rgba(255, 255, 255, 0.14)
     } else {
         Color::rgba(15, 23, 42, 0.14)
+    };
+    let fps_color = if perf.avg_frame_ms <= 8.5 {
+        tokens.success
+    } else if perf.avg_frame_ms <= 16.8 {
+        tokens.warning
+    } else {
+        tokens.danger
+    };
+
+    // Compact mode: sleek inline pill tucked on the right side of the category strip (zero overlap).
+    if compact {
+        let mut line = StackBuf::<64>::new();
+        let _ = write!(
+            line,
+            "{:.0} fps · {:.1} MB · {:.1}%",
+            perf.fps.min(9999.0),
+            perf.working_set_mb,
+            perf.cpu_percent
+        );
+        let pill_w = (formats.measure_text_width(line.as_str(), &formats.mono_hud) + 28.0)
+            .clamp(120.0, (width_dp - 320.0).max(120.0));
+        let pill_h = 22.0;
+        let px = (width_dp - pill_w - 14.0).max(12.0);
+        let py = 58.0 + 8.0; // aligned inside the 38 dp category pill strip below SEARCH_BAR_H
+        let pill_rect = D2D_RECT_F {
+            left: px,
+            top: py,
+            right: px + pill_w,
+            bottom: py + pill_h,
+        };
+        let rr = D2D1_ROUNDED_RECT {
+            rect: pill_rect,
+            radiusX: 11.0,
+            radiusY: 11.0,
+        };
+        let bg_c = to_d2d_color(bg);
+        let border_c = to_d2d_color(border);
+        let dot_c = to_d2d_color(fps_color);
+        let dot = D2D1_ELLIPSE {
+            point: Vector2 {
+                x: px + 10.0,
+                y: py + pill_h * 0.5,
+            },
+            radiusX: 3.0,
+            radiusY: 3.0,
+        };
+        unsafe {
+            brush.SetColor(&bg_c);
+            rt.FillRoundedRectangle(&rr, brush);
+            brush.SetColor(&border_c);
+            rt.DrawRoundedRectangle(&rr, brush, 0.75, None);
+            brush.SetColor(&dot_c);
+            rt.FillEllipse(&dot, brush);
+        }
+        formats.draw_text(
+            dc,
+            brush,
+            &formats.mono_hud,
+            line.as_str(),
+            D2D_RECT_F {
+                left: px + 18.0,
+                top: py,
+                right: px + pill_w - 8.0,
+                bottom: py + pill_h,
+            },
+            tokens.text_secondary,
+        );
+        return;
+    }
+
+    let hud_w = 236.0f32.min((width_dp - 28.0).max(160.0));
+    let hud_h = 114.0;
+    let x = (width_dp - hud_w - 14.0).max(12.0);
+    let y = 66.0;
+    let rect = D2D_RECT_F {
+        left: x,
+        top: y,
+        right: x + hud_w,
+        bottom: y + hud_h,
     };
 
     let rr = D2D1_ROUNDED_RECT {
@@ -120,13 +184,6 @@ pub fn draw_perf_hud(
     let pad = 10.0;
     let inner_l = x + pad;
     let inner_r = x + hud_w - pad;
-    let fps_color = if perf.avg_frame_ms <= 8.5 {
-        tokens.success
-    } else if perf.avg_frame_ms <= 16.8 {
-        tokens.warning
-    } else {
-        tokens.danger
-    };
 
     // Row 1: status dot + FPS + target Hz.
     let dot = D2D1_ELLIPSE {

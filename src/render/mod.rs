@@ -300,7 +300,7 @@ impl Renderer {
         hit_layout.clear();
 
         // Sync spring targets from the latest UiState snapshot.
-        let target_h = state.mode.target_height_dp().min(self.height_dp.max(116.0));
+        let target_h = state.mode.target_height_dp().min(self.height_dp.max(100.0));
         self.anim.set_target_height(target_h);
 
         if state.selected_index != self.last_selected || state.mode != self.last_mode {
@@ -356,9 +356,22 @@ impl Renderer {
             &tokens,
             state,
             width_dp,
-            show_body,
+            true,
             hit_layout,
         );
+
+        if state.mode == UiMode::Compact {
+            draw_category_strip(
+                dc,
+                brush,
+                &self.formats,
+                &tokens,
+                state.active_category,
+                &self.anim,
+                width_dp,
+                hit_layout,
+            );
+        }
 
         if show_body {
             match state.mode {
