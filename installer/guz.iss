@@ -2,7 +2,9 @@
 ; Build: iscc installer\guz.iss
 
 #define MyAppName "Guz"
-#define MyAppVersion "0.1.0"
+#ifndef MyAppVersion
+  #define MyAppVersion "0.1.0"
+#endif
 #define MyAppPublisher "Guz Contributors"
 #define MyAppExeName "guz.exe"
 #define MyAppURL "https://github.com/oddjob23/guz"

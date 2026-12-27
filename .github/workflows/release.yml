@@ -1,69 +1,112 @@
-name: Release
+name: Build, Audit & Release (main only)
 
+# Strictly runs ONLY when code lands on the protected `main` branch.
+# No pull requests, forks, or feature branches can trigger this workflow.
 on:
   push:
-    tags: ["v*"]
+    branches:
+      - main
 
-permissions:
-  contents: write
+permissions: {}
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
 
 jobs:
-  release-win64:
+  build-audit-release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'oddjob23/guz'
     runs-on: windows-latest
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout main (no persisted credentials)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
 
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Install stable MSVC Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: x86_64-pc-windows-msvc
 
-      - uses: Swatinem/rust-cache@v2
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - name: Build, test, and package portable ZIP
+      - name: Build release binary, verify stripped features & run unit tests
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           $env:RUSTFLAGS = "-C target-feature=+crt-static -C link-arg=/OPT:REF -C link-arg=/OPT:ICF -C link-arg=/DEBUG:NONE --remap-path-prefix=${{ github.workspace }}=/src --remap-path-prefix=$env:USERPROFILE=/u"
+          cargo check --no-default-features
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --release --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package portable ZIP & verify PE security hygiene
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
           ./scripts/package_release.ps1
-
-      - name: Verify PE hygiene (no VCRUNTIME140.dll, .rsrc present)
-        shell: pwsh
-        run: |
-          $exe = "dist\guz-${{ github.ref_name }}-win64\guz.exe"
-          if (-not (Test-Path $exe)) { throw "Expected $exe" }
-          $raw = [System.IO.File]::ReadAllBytes($exe)
-          $ascii = [System.Text.Encoding]::ASCII.GetString($raw)
+          $exe = Get-ChildItem dist\guz-*-win64\guz.exe | Select-Object -First 1
+          if (-not $exe) { throw "Release guz.exe not found in dist/" }
+          $bytes = [System.IO.File]::ReadAllBytes($exe.FullName)
+          if ($bytes.Length -gt 1572864) { throw "EXE exceeds 1.5 MB hard ceiling ($($bytes.Length) bytes)" }
+          $ascii = [System.Text.Encoding]::ASCII.GetString($bytes)
           if ($ascii -match "VCRUNTIME140\.dll") { throw "Unexpected dynamic VCRUNTIME140.dll import!" }
-          if (-not ($ascii -match "\.rsrc")) { throw "Missing .rsrc section!" }
-          Write-Host "PE hygiene verified!" -ForegroundColor Green
+          if (-not $ascii.Contains(".rsrc")) { throw "Missing .rsrc PE resource section!" }
+          Write-Host "PE hygiene verified: $($exe.Length) bytes, static CRT, .rsrc embedded." -ForegroundColor Green
 
-      # Uncomment once enrolled in SignPath Foundation (free OSS signing) or Azure Trusted Signing:
-      # - name: Sign guz.exe (SignPath Foundation)
-      #   uses: signpath/github-action-submit-signing-request@v1
-      #   with:
-      #     api-token: '${{ secrets.SIGNPATH_API_TOKEN }}'
-      #     organization-id: '<org-id>'
-      #     project-slug: 'guz'
-      #     signing-policy-slug: 'release-signing'
-      #     github-artifact-id: '<artifact-id>'
-
-      - name: Build per-user Inno Setup installer
+      - name: Build per-user Inno Setup installer & update SHA256SUMS
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           choco install innosetup --yes --no-progress
-          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\guz.iss
+          $cargoText = Get-Content Cargo.toml -Raw
+          if ($cargoText -notmatch '(?m)^version\s*=\s*"([^"]+)"') { throw "Cannot parse Cargo.toml version" }
+          $ver = $Matches[1]
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DMyAppVersion=$ver" installer\guz.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $inst = Get-ChildItem dist\GuzSetup-*-x64.exe | Select-Object -First 1
-          if ($inst) {
-            $hash = (Get-FileHash $inst.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-            Add-Content -Path dist\SHA256SUMS.txt -Value "$hash  $($inst.Name)"
-          }
+          if (-not $inst) { throw "Inno Setup installer output missing" }
+          $hash = (Get-FileHash $inst.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          Add-Content -Path dist\SHA256SUMS.txt -Value "$hash  $($inst.Name)" -Encoding UTF8
 
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            dist/guz-*.zip
-            dist/GuzSetup-*-x64.exe
-            dist/SHA256SUMS.txt
-          generate_release_notes: true
+      - name: Publish immutable GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cargoText = Get-Content Cargo.toml -Raw
+          if ($cargoText -notmatch '(?m)^version\s*=\s*"([^"]+)"') { throw "Cannot parse Cargo.toml version" }
+          $ver = $Matches[1]
+          $baseTag = "v$ver"
+          $existing = git tag -l $baseTag
+          $tag = if ([string]::IsNullOrWhiteSpace($existing)) { $baseTag } else { "$baseTag-r$env:GITHUB_RUN_NUMBER" }
+
+          $zip = (Get-ChildItem dist\guz-*-win64.zip | Select-Object -First 1).FullName
+          $inst = (Get-ChildItem dist\GuzSetup-*-x64.exe | Select-Object -First 1).FullName
+          $sums = (Resolve-Path dist\SHA256SUMS.txt).Path
+          $sumsText = Get-Content $sums -Raw
+
+          $shortSha = $env:GITHUB_SHA.Substring(0, 7)
+          $fence = '```'
+          $notes = @(
+            "Automated verified build from protected ``main`` (commit ``$shortSha``).",
+            "",
+            "### SHA-256 Checksums",
+            "${fence}text",
+            $sumsText.Trim(),
+            $fence
+          ) -join "`n"
+
+          gh release create $tag $zip $inst $sums `
+            --repo "${{ github.repository }}" `
+            --target "${{ github.sha }}" `
+            --title "Guz $tag" `
+            --notes $notes `
+            --generate-notes

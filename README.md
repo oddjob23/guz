@@ -6,6 +6,17 @@ Built with pure Win32 + Direct2D + DirectWrite + DirectComposition — **no Elec
 
 ![Guz — Fast Native Windows 11 Launcher & Utility Bar](docs/assets/guz-hero.png)
 
+<table>
+  <tr>
+    <td><img src="docs/assets/guz-monitor.png" alt="Guz Monitor &amp; Display Control" /></td>
+    <td><img src="docs/assets/guz-light-actions.png" alt="Guz Light Mode Accent Sync &amp; Action Drawer" /></td>
+  </tr>
+  <tr>
+    <td align="center"><sub><b>Monitor &amp; Display Control</b> — DDC/CI sliders, inputs, presets &amp; Easy Arrange</sub></td>
+    <td align="center"><sub><b>Windows Theme &amp; Accent Sync</b> — Light/Dark Mica + Hold-to-Delete Action Drawer</sub></td>
+  </tr>
+</table>
+
 ---
 
 ## Features
