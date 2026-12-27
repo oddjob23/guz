@@ -1,0 +1,6 @@
+/target
+/dist
+*.pdb
+perf/*.tmp
+perf/latest.json
+*.local.toml
