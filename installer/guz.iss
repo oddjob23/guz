@@ -31,8 +31,9 @@ WizardStyle=modern
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-AppMutex=Local\GuzLauncherSingleInstance
 CloseApplications=yes
+CloseApplicationsFilter=*.exe
+RestartApplications=no
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -55,3 +56,34 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName}"; Flags: nowait postinstall skipifsilent
+
+[Code]
+procedure CloseRunningGuz();
+var
+  Wnd: HWND;
+  ResultCode: Integer;
+begin
+  Wnd := FindWindowByClassName('GuzLauncherWindow');
+  if Wnd <> 0 then
+  begin
+    PostMessage(Wnd, $0010, 0, 0);
+    Sleep(350);
+  end;
+  if FindWindowByClassName('GuzLauncherWindow') <> 0 then
+  begin
+    Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM guz.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Sleep(200);
+  end;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  CloseRunningGuz();
+  Result := '';
+end;
+
+function InitializeUninstall(): Boolean;
+begin
+  CloseRunningGuz();
+  Result := True;
+end;
