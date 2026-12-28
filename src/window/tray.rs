@@ -23,12 +23,14 @@ const CMD_PERF_HUD: usize = 1002;
 const CMD_RELOAD: usize = 1003;
 const CMD_QUIT: usize = 1004;
 const CMD_TOGGLE_PAUSE: usize = 1005;
+const CMD_RESET_POSITION: usize = 1006;
 
 /// Command selected from the tray context menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
     Open,
     TogglePause,
+    ResetPosition,
     TogglePerfHud,
     ReloadConfig,
     Quit,
@@ -141,6 +143,12 @@ impl TrayIcon {
                 CMD_PERF_HUD,
                 w!("Toggle Perf HUD\tCtrl+Shift+P"),
             );
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                CMD_RESET_POSITION,
+                w!("Reset Window Position"),
+            );
             let _ = AppendMenuW(menu, MF_STRING, CMD_RELOAD, w!("Reload Config"));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, w!("Quit"));
@@ -163,6 +171,7 @@ impl TrayIcon {
         match selected {
             CMD_OPEN => Some(TrayAction::Open),
             CMD_TOGGLE_PAUSE => Some(TrayAction::TogglePause),
+            CMD_RESET_POSITION => Some(TrayAction::ResetPosition),
             CMD_PERF_HUD => Some(TrayAction::TogglePerfHud),
             CMD_RELOAD => Some(TrayAction::ReloadConfig),
             CMD_QUIT => Some(TrayAction::Quit),

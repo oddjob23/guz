@@ -28,7 +28,9 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
 };
 
-pub const CARD_RADIUS: f32 = 16.0;
+/// Matches Windows 11 `DWMWCP_ROUND` (`8 dp`) so DWM Mica glass and the Direct2D specular
+/// card border align pixel-for-pixel with zero outer sharp corners.
+pub const CARD_RADIUS: f32 = 8.0;
 pub const SEARCH_BAR_H: f32 = 58.0;
 pub const PILL_STRIP_H: f32 = 42.0;
 pub const ROW_H: f32 = 52.0;

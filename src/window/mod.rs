@@ -8,8 +8,8 @@ pub mod theme;
 pub mod tray;
 
 pub use backdrop::{
-    MonitorInfo, active_monitor_geometry, apply_backdrop, dpi_scale_for_hwnd,
-    enable_per_monitor_dpi_v2, monitor_geometry_for_hwnd,
+    MonitorInfo, active_monitor_geometry, apply_backdrop, clamp_window_origin, dpi_scale_for_hwnd,
+    enable_per_monitor_dpi_v2, monitor_geometry_at_xy, monitor_geometry_for_hwnd,
 };
 pub use focus_guard::should_suppress_hotkey;
 pub use hotkey::{DEFAULT_HOTKEY_SPEC, HOTKEY_ID, HotkeyManager, HotkeyRegistration, parse_hotkey};
@@ -25,7 +25,7 @@ use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT,
-    RECT, WPARAM,
+    POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{HBRUSH, ValidateRect};
 use windows::Win32::System::DataExchange::{
@@ -35,24 +35,25 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, SetFocus, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME,
-    VK_LEFT, VK_MENU, VK_NEXT, VK_OEM_COMMA, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB,
-    VK_UP,
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN,
+    VK_END, VK_ESCAPE, VK_HOME, VK_LBUTTON, VK_LEFT, VK_MENU, VK_NEXT, VK_OEM_COMMA, VK_PRIOR,
+    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    EVENT_SYSTEM_FOREGROUND, FindWindowW, GWLP_USERDATA, GetCaretBlinkTime, GetMessageW,
-    GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW, IsWindow, IsWindowVisible, KillTimer, LoadCursorW,
-    MSG, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, SW_HIDE,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetTimer,
+    EVENT_SYSTEM_FOREGROUND, FindWindowW, GWLP_USERDATA, GetCaretBlinkTime, GetCursorPos,
+    GetMessageW, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, IDC_ARROW, IDC_SIZEALL, IsWindow,
+    IsWindowVisible, KillTimer, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SW_HIDE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WA_INACTIVE,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE, WM_APP, WM_CHAR,
-    WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED,
+    WM_CHAR, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
     WM_DWMCOLORIZATIONCOLORCHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY, WM_IME_COMPOSITION,
     WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL,
-    WM_MOUSEMOVE, WM_NCCALCSIZE, WM_PAINT, WM_QUERYENDSESSION, WM_QUIT, WM_RBUTTONUP,
-    WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_QUERYENDSESSION, WM_QUIT,
+    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_SYSCHAR, WM_SYSKEYDOWN,
+    WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -168,6 +169,20 @@ pub fn show_hwnd_with_monitor(hwnd: HWND, mon: &MonitorInfo, width_dp: f32, heig
     let width_px = mon.dp_to_px(width_dp);
     let height_px = mon.dp_to_px(height_dp);
     let (x, y) = mon.center_upper_third_origin(width_px, height_px);
+    show_hwnd_at_origin(hwnd, mon, x, y, width_dp, height_dp);
+}
+
+/// Shows and sizes `hwnd` at an explicit physical screen origin `(x, y)` on `mon`.
+pub fn show_hwnd_at_origin(
+    hwnd: HWND,
+    mon: &MonitorInfo,
+    x: i32,
+    y: i32,
+    width_dp: f32,
+    height_dp: f32,
+) {
+    let width_px = mon.dp_to_px(width_dp);
+    let height_px = mon.dp_to_px(height_dp);
     if let Some(state) = unsafe { host_state(hwnd) } {
         state.dpi_scale.set(mon.dpi_scale);
         state.wake_anim.set(true);
@@ -187,6 +202,83 @@ pub fn show_hwnd_with_monitor(hwnd: HWND, mon: &MonitorInfo, width_dp: f32, heig
     }
 }
 
+/// Moves `hwnd` to `(x, y)` in physical pixels without resizing or altering Z-order.
+pub fn move_hwnd_xy(hwnd: HWND, x: i32, y: i32) {
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            x,
+            y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// Arms smooth manual container dragging when the left mouse button is still pressed.
+/// Uses a 4 px deadzone so clicks and double-clicks on the search bar stay crisp.
+pub fn begin_window_drag_hwnd(hwnd: HWND) {
+    if !key_down(VK_LBUTTON.0) {
+        return;
+    }
+    let Some(state) = (unsafe { host_state(hwnd) }) else {
+        return;
+    };
+    let mut cur = POINT::default();
+    let mut rc = RECT::default();
+    if unsafe { GetCursorPos(&mut cur).is_err() || GetWindowRect(hwnd, &mut rc).is_err() } {
+        return;
+    }
+    state.drag.set(Some(DragSession {
+        start_cursor_x: cur.x,
+        start_cursor_y: cur.y,
+        start_win_x: rc.left,
+        start_win_y: rc.top,
+        active: false,
+    }));
+    unsafe {
+        let _ = SetCapture(hwnd);
+    }
+}
+
+/// Resizes `hwnd` in physical pixels, keeping the expanded window inside the current monitor's work area.
+pub fn resize_hwnd_px(hwnd: HWND, width_px: u32, height_px: u32) {
+    let w = width_px.max(1) as i32;
+    let h = height_px.max(1) as i32;
+    let mut rc = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut rc).is_ok() } {
+        let mon = monitor_geometry_for_hwnd(hwnd);
+        let max_y = (mon.work_rect.bottom - h).max(mon.work_rect.top);
+        if rc.top > max_y {
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    rc.left,
+                    max_y,
+                    w,
+                    h,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            return;
+        }
+    }
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            w,
+            h,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
 /// Arms or cancels the 45-second one-shot tray idle timer for deferred `trim_working_set()`.
 pub fn set_idle_trim_timer(hwnd: HWND, enabled: bool) {
     if hwnd.is_invalid() {
@@ -198,23 +290,6 @@ pub fn set_idle_trim_timer(hwnd: HWND, enabled: bool) {
         } else {
             let _ = KillTimer(Some(hwnd), TIMER_IDLE_TRIM);
         }
-    }
-}
-
-/// Resizes `hwnd` in physical pixels without moving or changing Z-order.
-pub fn resize_hwnd_px(hwnd: HWND, width_px: u32, height_px: u32) {
-    let w = width_px.max(1) as i32;
-    let h = height_px.max(1) as i32;
-    unsafe {
-        let _ = SetWindowPos(
-            hwnd,
-            None,
-            0,
-            0,
-            w,
-            h,
-            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-        );
     }
 }
 
@@ -410,6 +485,15 @@ enum PendingEvent {
     TaskbarCreated,
 }
 
+#[derive(Clone, Copy)]
+struct DragSession {
+    start_cursor_x: i32,
+    start_cursor_y: i32,
+    start_win_x: i32,
+    start_win_y: i32,
+    active: bool,
+}
+
 struct HostState {
     dpi_scale: Cell<f32>,
     is_dark: Cell<bool>,
@@ -424,6 +508,7 @@ struct HostState {
     auto_paused: Cell<bool>,
     wake_anim: Cell<bool>,
     quit_requested: Cell<bool>,
+    drag: Cell<Option<DragSession>>,
     taskbar_created_msg: u32,
     hotkey: RefCell<HotkeyManager>,
     disabled_apps: RefCell<Vec<String>>,
@@ -450,6 +535,7 @@ impl HostState {
             auto_paused: Cell::new(false),
             wake_anim: Cell::new(false),
             quit_requested: Cell::new(false),
+            drag: Cell::new(None),
             taskbar_created_msg,
             hotkey: RefCell::new(HotkeyManager::new(hwnd)),
             disabled_apps: RefCell::new(Vec::new()),
@@ -518,7 +604,9 @@ impl WindowHost {
                 WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
                 WINDOW_CLASS_NAME,
                 WINDOW_TITLE,
-                WS_POPUP,
+                // WS_CAPTION enables native Windows 11 DWM rounded corners (DWMWCP_ROUND) + drop shadow
+                // while WM_NCCALCSIZE -> 0 and WM_NCHITTEST -> HTCLIENT keep the window 100% captionless.
+                WS_POPUP | WS_CAPTION,
                 x,
                 y,
                 width_px,
@@ -553,6 +641,15 @@ impl WindowHost {
         apply_backdrop(hwnd, is_dark, use_acrylic);
         unsafe {
             (*state_ptr).applied_backdrop.set(Some((is_dark, use_acrylic)));
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
         }
         let clipboard_listener = register_clipboard_listener(hwnd);
         let tray = Some(TrayIcon::new(hwnd, "Guz"));
@@ -770,7 +867,12 @@ impl WindowHost {
                                     other => {
                                         let cmd = match other {
                                             TrayAction::Open => WindowCommand::ShowOverlay,
-                                            TrayAction::TogglePerfHud => WindowCommand::TogglePerfHud,
+                                            TrayAction::ResetPosition => {
+                                                WindowCommand::ResetPosition
+                                            }
+                                            TrayAction::TogglePerfHud => {
+                                                WindowCommand::TogglePerfHud
+                                            }
                                             TrayAction::ReloadConfig => WindowCommand::ReloadConfig,
                                             TrayAction::Quit => WindowCommand::Quit,
                                             TrayAction::TogglePause => unreachable!(),
@@ -906,6 +1008,7 @@ unsafe extern "system" fn wndproc(
 ) -> LRESULT {
     match msg {
         WM_NCCALCSIZE => return LRESULT(0),
+        WM_NCHITTEST => return LRESULT(1), // HTCLIENT: keeps WS_CAPTION invisible & non-resizing
         WM_ERASEBKGND => return LRESULT(1),
         WM_PAINT => {
             unsafe {
@@ -1074,6 +1177,34 @@ unsafe extern "system" fn wndproc(
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
+            if let Some(mut drag) = state.drag.get() {
+                let mut cur = POINT::default();
+                if unsafe { GetCursorPos(&mut cur).is_ok() } {
+                    let dx = cur.x - drag.start_cursor_x;
+                    let dy = cur.y - drag.start_cursor_y;
+                    if !drag.active && (dx.abs() >= 4 || dy.abs() >= 4) {
+                        drag.active = true;
+                        state.drag.set(Some(drag));
+                    }
+                    if drag.active {
+                        unsafe {
+                            if let Ok(c) = LoadCursorW(None, IDC_SIZEALL) {
+                                SetCursor(Some(c));
+                            }
+                            let _ = SetWindowPos(
+                                hwnd,
+                                None,
+                                drag.start_win_x + dx,
+                                drag.start_win_y + dy,
+                                0,
+                                0,
+                                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                            );
+                        }
+                    }
+                }
+                return LRESULT(0);
+            }
             let (x, y) = lparam_point_dp(lparam, state.dpi_scale.get());
             state.push(PendingEvent::MouseMove(x, y));
             LRESULT(0)
@@ -1089,7 +1220,37 @@ unsafe extern "system" fn wndproc(
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            if let Some(drag) = state.drag.take() {
+                unsafe {
+                    let _ = ReleaseCapture();
+                    if let Ok(c) = LoadCursorW(None, IDC_ARROW) {
+                        SetCursor(Some(c));
+                    }
+                }
+                if drag.active {
+                    let mut rc = RECT::default();
+                    if unsafe { GetWindowRect(hwnd, &mut rc).is_ok() } {
+                        state.push(PendingEvent::Command(WindowCommand::WindowMoved(
+                            rc.left, rc.top,
+                        )));
+                    }
+                    return LRESULT(0);
+                }
+            }
             state.push(PendingEvent::MouseUp);
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            if let Some(drag) = state.drag.take()
+                && drag.active
+            {
+                let mut rc = RECT::default();
+                if unsafe { GetWindowRect(hwnd, &mut rc).is_ok() } {
+                    state.push(PendingEvent::Command(WindowCommand::WindowMoved(
+                        rc.left, rc.top,
+                    )));
+                }
+            }
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {

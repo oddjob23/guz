@@ -140,6 +140,30 @@ pub fn apply_backdrop(hwnd: HWND, is_dark: bool, use_acrylic: bool) {
     }
 }
 
+/// Returns work area, DPI scale, and current refresh rate of the monitor containing `(x, y)`.
+pub fn monitor_geometry_at_xy(x: i32, y: i32) -> MonitorInfo {
+    monitor_geometry_at_point(POINT { x, y })
+}
+
+/// Clamps a saved window origin `(x, y)` cleanly onto the nearest connected monitor's work area
+/// so unplugging an external display never leaves Guz off-screen.
+pub fn clamp_window_origin(
+    x: i32,
+    y: i32,
+    width_px: i32,
+    height_px: i32,
+) -> (i32, i32, MonitorInfo) {
+    let mon = monitor_geometry_at_point(POINT {
+        x: x.saturating_add(width_px / 2),
+        y: y.saturating_add(24),
+    });
+    let max_x = (mon.work_rect.right - width_px).max(mon.work_rect.left);
+    let max_y = (mon.work_rect.bottom - height_px).max(mon.work_rect.top);
+    let cx = x.clamp(mon.work_rect.left, max_x);
+    let cy = y.clamp(mon.work_rect.top, max_y);
+    (cx, cy, mon)
+}
+
 /// Returns work area, DPI scale, and current refresh rate of the monitor containing the cursor.
 pub fn active_monitor_geometry() -> MonitorInfo {
     let mut pt = POINT::default();

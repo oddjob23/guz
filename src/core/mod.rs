@@ -579,6 +579,8 @@ pub enum WindowCommand {
     ExecuteCopyPath,
     TogglePerfHud,
     ReloadConfig,
+    WindowMoved(i32, i32),
+    ResetPosition,
     ThemeChanged(bool),
     DisplayChanged,
     ClipboardUpdated,

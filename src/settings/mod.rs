@@ -74,6 +74,9 @@ pub struct AppConfig {
     pub theme: ThemeMode,
     pub max_results: usize,
     pub pause_in_fullscreen: bool,
+    pub remember_window_position: bool,
+    pub window_x: Option<i32>,
+    pub window_y: Option<i32>,
     pub disabled_apps: Vec<String>,
     pub custom_exe_dirs: Vec<String>,
     #[serde(default = "default_file_search_roots")]
@@ -94,6 +97,9 @@ impl Default for AppConfig {
             theme: ThemeMode::System,
             max_results: 8,
             pause_in_fullscreen: true,
+            remember_window_position: true,
+            window_x: None,
+            window_y: None,
             disabled_apps: Vec::new(),
             custom_exe_dirs: Vec::new(),
             file_search_roots: default_file_search_roots(),
@@ -436,6 +442,9 @@ mod tests {
         assert_eq!(cfg.max_results, 8);
         assert!(!cfg.scan_path_bins);
         assert!(cfg.pause_in_fullscreen);
+        assert!(cfg.remember_window_position);
+        assert_eq!(cfg.window_x, None);
+        assert_eq!(cfg.window_y, None);
         assert!(cfg.disabled_apps.is_empty());
         assert_eq!(cfg.file_search_max_files, 250_000);
         assert_eq!(cfg.file_search_max_ram_mb, 128);

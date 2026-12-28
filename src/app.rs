@@ -28,12 +28,14 @@ use crate::window::{
     WM_APP_EXEC_SECONDARY, WM_APP_HOTKEY_GUARD_CHANGED, WM_APP_IDLE_TRIM, WM_APP_OPEN_SETTINGS,
     WM_APP_PERF_HUD_TICK, WM_APP_SELECT_CATEGORY, WM_APP_SETTINGS_SPACE, WM_APP_SHIFT_TAB,
     WindowCallbacks, WindowHost, acquire_single_instance, active_monitor_geometry,
-    clear_hwnd_input, dpi_scale_for_hwnd, enable_per_monitor_dpi_v2, hide_hwnd,
-    is_hotkey_manual_paused_hwnd, is_hwnd_visible, register_hotkey_spec_hwnd, resize_hwnd_px,
-    select_all_hwnd_input, set_backdrop_hwnd, set_caret_blink_timer, set_hotkey_guard_config_hwnd,
-    set_hwnd_input, set_idle_trim_timer, set_perf_hud_timer, set_prefer_horizontal_adjust_hwnd,
-    set_settings_mode_hwnd, set_suppress_focus_hide_hwnd, show_hwnd_with_monitor, system_is_dark,
-    toggle_hotkey_manual_pause_hwnd, tokens_for_mode, wake_message_loop_hwnd,
+    begin_window_drag_hwnd, clamp_window_origin, clear_hwnd_input, dpi_scale_for_hwnd,
+    enable_per_monitor_dpi_v2, hide_hwnd, is_hotkey_manual_paused_hwnd, is_hwnd_visible,
+    move_hwnd_xy, register_hotkey_spec_hwnd, resize_hwnd_px, select_all_hwnd_input,
+    set_backdrop_hwnd, set_caret_blink_timer, set_hotkey_guard_config_hwnd, set_hwnd_input,
+    set_idle_trim_timer, set_perf_hud_timer, set_prefer_horizontal_adjust_hwnd,
+    set_settings_mode_hwnd, set_suppress_focus_hide_hwnd, show_hwnd_at_origin,
+    show_hwnd_with_monitor, system_is_dark, toggle_hotkey_manual_pause_hwnd, tokens_for_mode,
+    wake_message_loop_hwnd,
 };
 
 const MAX_VISIBLE_ROWS: usize = 6;
@@ -228,12 +230,26 @@ impl GuzApp {
         self.frame_tracker.mark_wake_start();
         set_idle_trim_timer(self.hwnd, false);
 
-        let mon = active_monitor_geometry();
+        let target_h_dp = self.state.mode.target_height_dp();
+        let (custom_origin, mon) = if self.config.remember_window_position
+            && let (Some(sx), Some(sy)) = (self.config.window_x, self.config.window_y)
+        {
+            let approx_mon = active_monitor_geometry();
+            let est_w = (self.width_dp * approx_mon.dpi_scale.max(1.0)).round() as i32;
+            let est_h = (target_h_dp * approx_mon.dpi_scale.max(1.0)).round() as i32;
+            let (cx, cy, target_mon) = clamp_window_origin(sx, sy, est_w, est_h);
+            // Re-clamp with the target monitor's exact DPI scale if it differs.
+            let exact_w = target_mon.dp_to_px(self.width_dp);
+            let exact_h = target_mon.dp_to_px(target_h_dp);
+            let (fx, fy, exact_mon) = clamp_window_origin(cx, cy, exact_w, exact_h);
+            (Some((fx, fy)), exact_mon)
+        } else {
+            (None, active_monitor_geometry())
+        };
         self.dpi_scale = mon.dpi_scale.max(1.0);
         self.frame_tracker.set_target_hz(mon.refresh_hz);
         self.renderer.set_target_hz(mon.refresh_hz);
 
-        let target_h_dp = self.state.mode.target_height_dp();
         let w_px = (self.width_dp * self.dpi_scale).round().max(1.0) as u32;
         let h_px = (target_h_dp * self.dpi_scale).round().max(1.0) as u32;
         self.last_visible_height_px = h_px;
@@ -266,7 +282,11 @@ impl GuzApp {
             &mut self.hit_layout,
         );
 
-        show_hwnd_with_monitor(self.hwnd, &mon, self.width_dp, target_h_dp);
+        if let Some((ox, oy)) = custom_origin {
+            show_hwnd_at_origin(self.hwnd, &mon, ox, oy, self.width_dp, target_h_dp);
+        } else {
+            show_hwnd_with_monitor(self.hwnd, &mon, self.width_dp, target_h_dp);
+        }
         self.frame_tracker.mark_frame_presented();
         set_caret_blink_timer(self.hwnd, true);
         if self.state.show_perf_hud {
@@ -585,6 +605,18 @@ impl GuzApp {
                         "Game Mode ON: hotkey paused"
                     } else {
                         "Game Mode OFF: hotkey resumed"
+                    });
+                } else if id == "setting:remember-pos" {
+                    self.config.remember_window_position = new_val;
+                    if !new_val {
+                        self.config.window_x = None;
+                        self.config.window_y = None;
+                    }
+                    let _ = save_config(&self.config);
+                    self.set_toast(if new_val {
+                        "Window position will be remembered when dragged"
+                    } else {
+                        "Window will auto-center on cursor monitor"
                     });
                 } else {
                     self.plugins.set_enabled(id, new_val);
@@ -1026,6 +1058,26 @@ impl WindowCallbacks for GuzApp {
                 self.force_dirty = true;
             }
             WindowCommand::ReloadConfig => self.reload_config(),
+            WindowCommand::WindowMoved(x, y) => {
+                if self.config.remember_window_position {
+                    self.config.window_x = Some(x);
+                    self.config.window_y = Some(y);
+                    let _ = save_config(&self.config);
+                }
+            }
+            WindowCommand::ResetPosition => {
+                self.config.window_x = None;
+                self.config.window_y = None;
+                let _ = save_config(&self.config);
+                if is_hwnd_visible(self.hwnd) {
+                    let mon = active_monitor_geometry();
+                    let w_px = mon.dp_to_px(self.width_dp);
+                    let h_px = mon.dp_to_px(self.state.mode.target_height_dp());
+                    let (x, y) = mon.center_upper_third_origin(w_px, h_px);
+                    move_hwnd_xy(self.hwnd, x, y);
+                }
+                self.set_toast("Window position reset");
+            }
             WindowCommand::ThemeChanged(sys_dark) => {
                 let effective_dark = match self.config.theme {
                     ThemeMode::System => sys_dark,
@@ -1134,6 +1186,9 @@ impl WindowCallbacks for GuzApp {
             }
             if double && !self.state.query.is_empty() {
                 select_all_hwnd_input(self.hwnd);
+            } else if !double {
+                // Allow dragging the search bar smoothly (4 px threshold preserves clicks).
+                begin_window_drag_hwnd(self.hwnd);
             }
             self.force_dirty = true;
             return;
@@ -1155,6 +1210,8 @@ impl WindowCallbacks for GuzApp {
             if let Some(idx) = self.hit_layout.hit_plugin_toggle(x_dp, y_dp) {
                 self.state.selected_index = idx;
                 self.execute_action(ActionKind::Primary);
+            } else if !double {
+                begin_window_drag_hwnd(self.hwnd);
             }
             return;
         }
@@ -1230,6 +1287,9 @@ impl WindowCallbacks for GuzApp {
                 self.set_toast("Layout applied");
                 return;
             }
+            if !double {
+                begin_window_drag_hwnd(self.hwnd);
+            }
             return;
         }
         if let Some(cta_rect) = self.hit_layout.preview_cta
@@ -1269,6 +1329,11 @@ impl WindowCallbacks for GuzApp {
                 self.request_selected_file_preview();
                 self.force_dirty = true;
             }
+            return;
+        }
+        // Any non-interactive part of the container (footer, background, preview frame) can drag the window.
+        if !double {
+            begin_window_drag_hwnd(self.hwnd);
         }
     }
 
@@ -1511,6 +1576,12 @@ fn build_settings_toggles_from(
         name: "Game Mode (Pause Hotkey)",
         description: "Manually pause global hotkey (also in tray menu)",
         enabled: is_hotkey_manual_paused_hwnd(hwnd),
+    });
+    toggles.push(PluginToggle {
+        id: "setting:remember-pos",
+        name: "Remember Window Position",
+        description: "Drag search bar or container to move; reset anytime from tray menu",
+        enabled: config.remember_window_position,
     });
     toggles
 }
