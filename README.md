@@ -22,7 +22,7 @@ Built with pure Win32 + Direct2D + DirectWrite + DirectComposition: **no Electro
 ## Features
 
 - **58 dp Spotlight Bar (`Alt+Space`):** Pure single-line search bar when empty; expands smoothly only when searching or cycling categories (`←` / `→` or `Ctrl+1..7`).
-- **Fuzzy App, File & Settings Search:** Indexes Start Menu `.lnk` shortcuts, UWP/MSIX `shell:AppsFolder` apps, App Paths, and user folders (`Documents`, `Downloads`, `Desktop`) with typo tolerance and frecency ranking. Deduplicates Microsoft Store vs Win32 entries automatically.
+- **Fuzzy App, File & Media Search:** Indexes Start Menu `.lnk` shortcuts, UWP/MSIX `shell:AppsFolder` apps, App Paths, and user folders (`Documents`, `Downloads`, `Desktop`, `Pictures`, `Videos`, `Music`) with typo tolerance, frecency ranking, instant image dimension previews, and media filters (`img`, `vid`, `audio`, `media`). Deduplicates Microsoft Store vs Win32 entries automatically.
 - **Built-In Windows Shortcut Hints:** Instead of duplicating OS features, searching `language`, `screenshot`, `emoji`, `snap`, `task manager`, or `shortcuts` surfaces native Windows 11 shortcuts (`Win+Space`, `Win+Shift+S`, `Win+.`, `Win+Z`, `Ctrl+Shift+Esc`) with alternates and one-click copy.
 - **Inline Calculator, Units & Color Swatches:** Instant math, hex/binary literals, unit conversions, DPI scaling helpers, and color previews (`#60a5fa`).
 - **Privacy-First Clipboard History (`clip` / `Ctrl+6`):** 64-item ring buffer that automatically skips password-manager entries (`ExcludeClipboardContentFromMonitorProcessing`, `Clipboard Viewer Ignore` / KeePass, `CanIncludeInClipboardHistory = 0`, `CanUploadToCloudClipboard = 0`).

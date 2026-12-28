@@ -8,7 +8,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{
-    FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
+    FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music, FOLDERID_Pictures,
+    FOLDERID_Videos, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -266,13 +267,16 @@ pub fn monitor_profiles_path() -> PathBuf {
     config_dir().join("monitor_profiles.toml")
 }
 
-/// Resolve user's default `Documents`, `Downloads`, and `Desktop` folders.
+/// Resolve user's default Documents, Downloads, Desktop, Pictures, Videos, and Music folders.
 pub fn default_file_search_roots() -> Vec<String> {
-    let mut roots = Vec::with_capacity(3);
+    let mut roots = Vec::with_capacity(6);
     for (folder_id, fallback_name) in [
         (&FOLDERID_Documents, "Documents"),
         (&FOLDERID_Downloads, "Downloads"),
         (&FOLDERID_Desktop, "Desktop"),
+        (&FOLDERID_Pictures, "Pictures"),
+        (&FOLDERID_Videos, "Videos"),
+        (&FOLDERID_Music, "Music"),
     ] {
         let resolved = resolve_known_folder(folder_id).or_else(|| {
             std::env::var_os("USERPROFILE").map(|home| {

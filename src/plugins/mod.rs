@@ -274,6 +274,12 @@ impl PluginManager {
         self.files.refresh_index();
     }
 
+    pub fn update_file_roots(&self, roots: Vec<String>) {
+        let _ = roots;
+        #[cfg(feature = "plugin-files")]
+        self.files.update_roots(roots);
+    }
+
     fn active_plugins(&self) -> Vec<&dyn LauncherPlugin> {
         let mut list: Vec<&dyn LauncherPlugin> = Vec::with_capacity(5);
         #[cfg(feature = "plugin-calc")]
