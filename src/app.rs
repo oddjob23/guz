@@ -777,7 +777,7 @@ impl GuzApp {
             HotkeyRegistration::Failed(_) => "Tray only".to_string(),
         };
         self.plugins.sync_enabled(self.config.enabled_plugins.clone());
-        self.plugins.update_file_roots(self.config.file_search_roots.clone());
+        self.plugins.update_file_config(&self.config);
         set_hotkey_guard_config_hwnd(
             self.hwnd,
             self.config.pause_in_fullscreen,

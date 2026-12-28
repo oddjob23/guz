@@ -77,6 +77,10 @@ pub struct AppConfig {
     pub disabled_apps: Vec<String>,
     pub custom_exe_dirs: Vec<String>,
     pub file_search_roots: Vec<String>,
+    pub file_search_exclude_dirs: Vec<String>,
+    pub file_search_max_files: usize,
+    pub file_search_max_ram_mb: usize,
+    pub file_search_max_depth: usize,
     pub scan_path_bins: bool,
     pub enabled_plugins: EnabledPlugins,
 }
@@ -92,6 +96,10 @@ impl Default for AppConfig {
             disabled_apps: Vec::new(),
             custom_exe_dirs: Vec::new(),
             file_search_roots: default_file_search_roots(),
+            file_search_exclude_dirs: default_file_search_exclude_dirs(),
+            file_search_max_files: 250_000,
+            file_search_max_ram_mb: 128,
+            file_search_max_depth: 12,
             scan_path_bins: false,
             enabled_plugins: EnabledPlugins::default(),
         }
@@ -267,6 +275,31 @@ pub fn monitor_profiles_path() -> PathBuf {
     config_dir().join("monitor_profiles.toml")
 }
 
+/// Default directory names skipped during file & media indexing.
+pub fn default_file_search_exclude_dirs() -> Vec<String> {
+    [
+        "node_modules",
+        ".git",
+        "target",
+        ".hg",
+        ".svn",
+        "$recycle.bin",
+        "system volume information",
+        "__pycache__",
+        ".venv",
+        "venv",
+        "dist",
+        "build",
+        ".next",
+        "obj",
+        "bin",
+        ".cache",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
+}
+
 /// Resolve user's default Documents, Downloads, Desktop, Pictures, Videos, and Music folders.
 pub fn default_file_search_roots() -> Vec<String> {
     let mut roots = Vec::with_capacity(6);
@@ -324,6 +357,9 @@ pub fn load_config() -> AppConfig {
     if cfg.file_search_roots.is_empty() {
         cfg.file_search_roots = default_file_search_roots();
     }
+    cfg.file_search_max_files = cfg.file_search_max_files.clamp(1_000, 3_000_000);
+    cfg.file_search_max_ram_mb = cfg.file_search_max_ram_mb.clamp(4, 1024);
+    cfg.file_search_max_depth = cfg.file_search_max_depth.clamp(1, 32);
     cfg
 }
 
@@ -402,6 +438,10 @@ mod tests {
         assert!(!cfg.scan_path_bins);
         assert!(cfg.pause_in_fullscreen);
         assert!(cfg.disabled_apps.is_empty());
+        assert_eq!(cfg.file_search_max_files, 250_000);
+        assert_eq!(cfg.file_search_max_ram_mb, 128);
+        assert_eq!(cfg.file_search_max_depth, 12);
+        assert!(!cfg.file_search_exclude_dirs.is_empty());
         assert!(cfg.enabled_plugins.calc);
         assert!(cfg.enabled_plugins.monitor);
     }

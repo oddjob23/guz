@@ -58,7 +58,16 @@ impl PluginManager {
                 config.enabled_plugins.monitor,
             ),
             #[cfg(feature = "plugin-files")]
-            files: files::FilesPlugin::new(config.file_search_roots.clone(), notify_hwnd_raw),
+            files: files::FilesPlugin::new(
+                files::FileIndexConfig::from_parts(
+                    config.file_search_roots.clone(),
+                    config.file_search_exclude_dirs.clone(),
+                    config.file_search_max_files,
+                    config.file_search_max_ram_mb,
+                    config.file_search_max_depth,
+                ),
+                notify_hwnd_raw,
+            ),
         }
     }
 
@@ -274,10 +283,16 @@ impl PluginManager {
         self.files.refresh_index();
     }
 
-    pub fn update_file_roots(&self, roots: Vec<String>) {
-        let _ = roots;
+    pub fn update_file_config(&self, config: &AppConfig) {
+        let _ = config;
         #[cfg(feature = "plugin-files")]
-        self.files.update_roots(roots);
+        self.files.update_config(files::FileIndexConfig::from_parts(
+            config.file_search_roots.clone(),
+            config.file_search_exclude_dirs.clone(),
+            config.file_search_max_files,
+            config.file_search_max_ram_mb,
+            config.file_search_max_depth,
+        ));
     }
 
     fn active_plugins(&self) -> Vec<&dyn LauncherPlugin> {

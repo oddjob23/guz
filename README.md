@@ -22,7 +22,7 @@ Built with pure Win32 + Direct2D + DirectWrite + DirectComposition: **no Electro
 ## Features
 
 - **58 dp Spotlight Bar (`Alt+Space`):** Pure single-line search bar when empty; expands smoothly only when searching or cycling categories (`←` / `→` or `Ctrl+1..7`).
-- **Fuzzy App, File & Media Search:** Indexes Start Menu `.lnk` shortcuts, UWP/MSIX `shell:AppsFolder` apps, App Paths, and user folders (`Documents`, `Downloads`, `Desktop`, `Pictures`, `Videos`, `Music`) with typo tolerance, frecency ranking, instant image dimension previews, and media filters (`img`, `vid`, `audio`, `media`). Deduplicates Microsoft Store vs Win32 entries automatically.
+- **Fuzzy App, File & Media Search:** Indexes Start Menu `.lnk` shortcuts, UWP/MSIX `shell:AppsFolder` apps, App Paths, and user folders (`Documents`, `Downloads`, `Desktop`, `Pictures`, `Videos`, `Music`) in a compact packed RAM index (~85 bytes/file: 250k files default, up to 1.5M+ files in 128 MB or 3M files in 256 MB) with configurable roots, exclusions, file/RAM limits, typo tolerance, frecency ranking, image dimension previews, and media filters (`img`, `vid`, `audio`, `media`). Deduplicates Microsoft Store vs Win32 entries automatically.
 - **Built-In Windows Shortcut Hints:** Instead of duplicating OS features, searching `language`, `screenshot`, `emoji`, `snap`, `task manager`, or `shortcuts` surfaces native Windows 11 shortcuts (`Win+Space`, `Win+Shift+S`, `Win+.`, `Win+Z`, `Ctrl+Shift+Esc`) with alternates and one-click copy.
 - **Inline Calculator, Units & Color Swatches:** Instant math, hex/binary literals, unit conversions, DPI scaling helpers, and color previews (`#60a5fa`).
 - **Privacy-First Clipboard History (`clip` / `Ctrl+6`):** 64-item ring buffer that automatically skips password-manager entries (`ExcludeClipboardContentFromMonitorProcessing`, `Clipboard Viewer Ignore` / KeePass, `CanIncludeInClipboardHistory = 0`, `CanUploadToCloudClipboard = 0`).
@@ -80,6 +80,13 @@ max_results = 8
 pause_in_fullscreen = true
 disabled_apps = ["League of Legends.exe", "cs2.exe", "mstsc.exe"]
 scan_path_bins = false
+
+# File & Media Index controls (~85 bytes/file in packed RAM slabs)
+file_search_max_files = 250000
+file_search_max_ram_mb = 128
+file_search_max_depth = 12
+file_search_exclude_dirs = ["node_modules", ".git", "target", ".venv", "dist", "build"]
+# file_search_roots = ["C:\\Users\\you\\Documents", "D:\\Media"]
 ```
 
 ---

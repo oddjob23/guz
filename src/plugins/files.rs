@@ -1,30 +1,82 @@
-//! Lightweight bounded file & media search across Documents, Downloads, Desktop, Pictures, Videos, and Music.
+//! Compact, high-capacity file & media search across user-configured folders.
+//!
+//! Stores directories and extensions in interned tables and packs filenames into
+//! contiguous string slabs (~80-95 bytes per file), enabling 100,000+ to 2,000,000+
+//! indexed files inside user-configurable file-count and RAM ceilings.
 
 use crate::core::{
     ActionItem, ActionKind, BuiltinIcon, Category, ExecOutcome, IconRef, InlineControl,
     LauncherPlugin, QueryCtx, ResultItem, WM_APP_PLUGIN_INVALIDATE,
 };
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::Read;
+use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-const MAX_INDEXED_FILES: usize = 8_000;
-const MAX_DEPTH: usize = 6;
 const MAX_PREVIEW_BYTES: u64 = 512 * 1024;
 const MAX_PREVIEW_LINES: usize = 12;
-const RESCAN_COOLDOWN: Duration = Duration::from_secs(60);
+const RESCAN_COOLDOWN: Duration = Duration::from_secs(300);
 
+/// Runtime configuration controlling which folders, exclusions, file cap, and RAM ceiling Guz uses.
+#[derive(Debug, Clone)]
+pub struct FileIndexConfig {
+    pub roots: Vec<PathBuf>,
+    pub exclude_dirs: Vec<String>,
+    pub max_files: usize,
+    pub max_ram_bytes: usize,
+    pub max_depth: usize,
+}
+
+impl FileIndexConfig {
+    pub fn from_parts(
+        roots: Vec<String>,
+        exclude_dirs: Vec<String>,
+        max_files: usize,
+        max_ram_mb: usize,
+        max_depth: usize,
+    ) -> Self {
+        let roots = roots
+            .into_iter()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .collect();
+        let exclude_dirs = exclude_dirs
+            .into_iter()
+            .map(|s| normalize_exclude_rule(&s))
+            .filter(|s| !s.is_empty())
+            .collect();
+        Self {
+            roots,
+            exclude_dirs,
+            max_files: max_files.clamp(1_000, 3_000_000),
+            max_ram_bytes: max_ram_mb.clamp(4, 1024).saturating_mul(1024 * 1024),
+            max_depth: max_depth.clamp(1, 32),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FileIndexStats {
+    pub file_count: usize,
+    pub dir_count: usize,
+    pub ram_bytes: usize,
+    pub truncated_by_files: bool,
+    pub truncated_by_ram: bool,
+}
+
+#[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MediaKind {
-    Image,
-    Video,
-    Audio,
-    Other,
+    Other = 0,
+    Image = 1,
+    Video = 2,
+    Audio = 3,
 }
 
 impl MediaKind {
@@ -93,80 +145,144 @@ fn parse_media_query(trimmed: &str) -> (MediaFilter, &str, bool) {
     }
 }
 
-const IGNORED_DIRS: &[&str] = &[
-    "node_modules",
-    ".git",
-    "target",
-    ".hg",
-    ".svn",
-    "$recycle.bin",
-    "system volume information",
-    "__pycache__",
-    ".venv",
-    "venv",
-    "dist",
-    "build",
-    ".next",
-];
-
 #[derive(Debug, Clone)]
-struct FileEntry {
-    name: String,
-    name_lower: String,
+struct DirEntry {
     path: String,
-    parent: String,
-    ext: String,
+    path_lower: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PackedFileEntry {
+    dir_id: u32,
+    name_off: u32,
+    name_len: u16,
+    lower_off: u32,
+    lower_len: u16,
+    ext_id: u16,
     media_kind: MediaKind,
     size: u64,
-    modified: Option<SystemTime>,
+    modified_secs: u64,
 }
 
 #[derive(Default)]
 struct FileIndex {
-    entries: Vec<FileEntry>,
+    dirs: Vec<DirEntry>,
+    exts: Vec<String>,
+    names_slab: String,
+    lower_slab: String,
+    entries: Vec<PackedFileEntry>,
+    dirs_bytes: usize,
+    exts_bytes: usize,
+    truncated_by_files: bool,
+    truncated_by_ram: bool,
     last_scan: Option<Instant>,
     initialized: bool,
 }
 
+impl FileIndex {
+    fn estimated_ram_bytes(&self) -> usize {
+        self.entries.capacity().saturating_mul(size_of::<PackedFileEntry>())
+            + self.names_slab.capacity()
+            + self.lower_slab.capacity()
+            + self.dirs.capacity().saturating_mul(size_of::<DirEntry>())
+            + self.dirs_bytes
+            + self.exts.capacity().saturating_mul(size_of::<String>())
+            + self.exts_bytes
+    }
+
+    #[inline]
+    fn entry_name(&self, e: &PackedFileEntry) -> &str {
+        let start = e.name_off as usize;
+        let end = start + e.name_len as usize;
+        &self.names_slab[start..end]
+    }
+
+    #[inline]
+    fn entry_lower(&self, e: &PackedFileEntry) -> &str {
+        let start = e.lower_off as usize;
+        let end = start + e.lower_len as usize;
+        &self.lower_slab[start..end]
+    }
+
+    #[inline]
+    fn entry_ext(&self, e: &PackedFileEntry) -> &str {
+        self.exts
+            .get(e.ext_id as usize)
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+
+    #[inline]
+    fn entry_dir(&self, e: &PackedFileEntry) -> &str {
+        self.dirs
+            .get(e.dir_id as usize)
+            .map(|d| d.path.as_str())
+            .unwrap_or("")
+    }
+
+    fn entry_full_path(&self, e: &PackedFileEntry) -> String {
+        join_dir_name(self.entry_dir(e), self.entry_name(e))
+    }
+
+    fn remove_path(&mut self, target_path: &str) {
+        let target_norm = target_path.replace('/', "\\");
+        let dirs = &self.dirs;
+        let names = &self.names_slab;
+        self.entries.retain(|e| {
+            let dir = dirs
+                .get(e.dir_id as usize)
+                .map(|d| d.path.as_str())
+                .unwrap_or("");
+            let start = e.name_off as usize;
+            let end = start + e.name_len as usize;
+            let name = &names[start..end];
+            !join_dir_name(dir, name).eq_ignore_ascii_case(&target_norm)
+        });
+    }
+
+    fn stats(&self) -> FileIndexStats {
+        FileIndexStats {
+            file_count: self.entries.len(),
+            dir_count: self.dirs.len(),
+            ram_bytes: self.estimated_ram_bytes(),
+            truncated_by_files: self.truncated_by_files,
+            truncated_by_ram: self.truncated_by_ram,
+        }
+    }
+}
+
 pub struct FilesPlugin {
-    roots: Arc<RwLock<Vec<PathBuf>>>,
+    config: Arc<RwLock<FileIndexConfig>>,
     index: Arc<RwLock<FileIndex>>,
     scanning: Arc<AtomicBool>,
     notify_hwnd: Arc<AtomicIsize>,
 }
 
 impl FilesPlugin {
-    pub fn new(roots: Vec<String>, notify_hwnd_raw: isize) -> Self {
-        let root_paths = roots
-            .into_iter()
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from)
-            .collect();
+    pub fn new(config: FileIndexConfig, notify_hwnd_raw: isize) -> Self {
         Self {
-            roots: Arc::new(RwLock::new(root_paths)),
+            config: Arc::new(RwLock::new(config)),
             index: Arc::new(RwLock::new(FileIndex::default())),
             scanning: Arc::new(AtomicBool::new(false)),
             notify_hwnd: Arc::new(AtomicIsize::new(notify_hwnd_raw)),
         }
     }
 
-    pub fn update_roots(&self, roots: Vec<String>) {
-        let next: Vec<PathBuf> = roots
-            .into_iter()
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from)
-            .collect();
-        if let Ok(mut guard) = self.roots.write() {
-            *guard = next;
+    pub fn update_config(&self, config: FileIndexConfig) {
+        if let Ok(mut guard) = self.config.write() {
+            *guard = config;
         }
         self.refresh_index();
+    }
+
+    pub fn index_stats(&self) -> FileIndexStats {
+        self.index.read().map(|g| g.stats()).unwrap_or_default()
     }
 
     pub fn set_notify_hwnd(&self, hwnd_raw: isize) {
         self.notify_hwnd.store(hwnd_raw, Ordering::Relaxed);
     }
 
-    /// Update configured search roots and trigger a fresh background scan on next query/refresh.
     pub fn refresh_index(&self) {
         self.spawn_scan(true);
     }
@@ -174,12 +290,14 @@ impl FilesPlugin {
     /// Synchronous scan helper (useful in unit tests).
     #[allow(dead_code)]
     pub fn refresh_index_sync(&self) {
-        let roots = self.roots.read().map(|g| g.clone()).unwrap_or_default();
-        let entries = scan_roots(&roots);
+        let cfg = self
+            .config
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| FileIndexConfig::from_parts(Vec::new(), Vec::new(), 1_000, 4, 1));
+        let built = scan_roots(&cfg);
         if let Ok(mut guard) = self.index.write() {
-            guard.entries = entries;
-            guard.last_scan = Some(Instant::now());
-            guard.initialized = true;
+            *guard = built;
         }
     }
 
@@ -204,7 +322,7 @@ impl FilesPlugin {
             return;
         }
 
-        let roots = self.roots.read().map(|g| g.clone()).unwrap_or_default();
+        let cfg = self.config.read().map(|g| g.clone()).ok();
         let index = Arc::clone(&self.index);
         let scanning = Arc::clone(&self.scanning);
         let notify_hwnd = Arc::clone(&self.notify_hwnd);
@@ -212,11 +330,11 @@ impl FilesPlugin {
         std::thread::Builder::new()
             .name("guz-files-scan".to_string())
             .spawn(move || {
-                let entries = scan_roots(&roots);
-                if let Ok(mut guard) = index.write() {
-                    guard.entries = entries;
-                    guard.last_scan = Some(Instant::now());
-                    guard.initialized = true;
+                if let Some(cfg) = cfg {
+                    let built = scan_roots(&cfg);
+                    if let Ok(mut guard) = index.write() {
+                        *guard = built;
+                    }
                 }
                 scanning.store(false, Ordering::SeqCst);
                 let hwnd_raw = notify_hwnd.load(Ordering::Relaxed);
@@ -245,7 +363,7 @@ impl LauncherPlugin for FilesPlugin {
     }
 
     fn description(&self) -> &'static str {
-        "Search Documents, Downloads, Desktop, Pictures, Videos, and Music (img/vid/audio/media)"
+        "Packed RAM index for Documents, Downloads, Desktop, Pictures, Videos & Music"
     }
 
     fn category(&self) -> Category {
@@ -268,39 +386,19 @@ impl LauncherPlugin for FilesPlugin {
             return;
         };
 
-        let mut matches: Vec<(i32, &FileEntry)> = Vec::new();
-        for entry in &guard.entries {
-            if !media_filter.matches(entry.media_kind) {
-                continue;
-            }
-            let score = if q.is_empty() {
-                if explicit { 620 } else { 350 }
-            } else if entry.name_lower == q {
-                720
-            } else if entry.name_lower.starts_with(&q) {
-                640
-            } else if entry.ext == q {
-                580
-            } else if entry.name_lower.contains(&q) {
-                520
-            } else if contains_ascii_icase(&entry.path, &q) {
-                380
-            } else {
-                continue;
-            };
-            matches.push((score, entry));
-        }
-
-        matches.sort_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then_with(|| b.1.modified.cmp(&a.1.modified))
-        });
-
         let limit = ctx.max_results.max(8);
-        for (idx, (score, entry)) in matches.into_iter().take(limit).enumerate() {
+        let matches = query_packed_index(&guard, media_filter, &q, explicit, limit);
+
+        for (idx, (score, entry_idx)) in matches.into_iter().enumerate() {
+            let entry = &guard.entries[entry_idx];
+            let name = guard.entry_name(entry);
+            let ext = guard.entry_ext(entry);
+            let parent = guard.entry_dir(entry);
+            let full_path = guard.entry_full_path(entry);
+
             let size_label = format_bytes(entry.size);
-            let modified_label = format_system_time(entry.modified);
-            let ext_upper = entry.ext.to_ascii_uppercase();
+            let modified_label = format_unix_secs(entry.modified_secs);
+            let ext_upper = ext.to_ascii_uppercase();
             let file_type = if entry.media_kind != MediaKind::Other && !ext_upper.is_empty() {
                 format!("{} · {ext_upper}", entry.media_kind.label())
             } else if ext_upper.is_empty() {
@@ -311,29 +409,37 @@ impl LauncherPlugin for FilesPlugin {
 
             // Read preview snippet (for text) or header dimensions (for images) on top 3 matches.
             let inline_control = if idx < 3 {
-                read_text_preview(entry, &file_type, &size_label, &modified_label)
+                read_text_preview(
+                    &full_path,
+                    name,
+                    ext,
+                    entry.size,
+                    &file_type,
+                    &size_label,
+                    &modified_label,
+                )
             } else {
                 None
             };
             let mut preview_meta = Vec::with_capacity(5);
             preview_meta.push(("Type", file_type));
             if idx < 3 && entry.media_kind == MediaKind::Image {
-                if let Some((w, h)) = read_image_dimensions(&entry.path, &entry.ext) {
+                if let Some((w, h)) = read_image_dimensions(&full_path, ext) {
                     preview_meta.push(("Dimensions", format!("{w} × {h} px")));
                 }
             }
             preview_meta.push(("Size", size_label.clone()));
             preview_meta.push(("Modified", modified_label));
-            preview_meta.push(("Folder", entry.parent.clone()));
+            preview_meta.push(("Folder", parent.to_string()));
 
             out.push(ResultItem {
-                id: format!("file:{}", entry.path),
+                id: format!("file:{full_path}"),
                 plugin_id: self.id(),
                 category: Category::Files,
-                title: entry.name.clone(),
-                subtitle: format!("{} · {size_label}", entry.parent),
+                title: name.to_string(),
+                subtitle: format!("{parent} · {size_label}"),
                 score,
-                icon: IconRef::ShellPath(entry.path.clone()),
+                icon: IconRef::ShellPath(full_path),
                 shortcut_hint: Some("↵ Open"),
                 badge: (!ext_upper.is_empty()).then_some(ext_upper),
                 inline_control,
@@ -382,7 +488,7 @@ impl LauncherPlugin for FilesPlugin {
             ActionKind::Remove => match crate::launch::move_to_recycle_bin(path) {
                 Ok(()) => {
                     if let Ok(mut guard) = self.index.write() {
-                        guard.entries.retain(|e| e.path != path);
+                        guard.remove_path(path);
                     }
                     ExecOutcome::KeepOpen {
                         toast: Some("Moved to Recycle Bin".to_string()),
@@ -408,43 +514,182 @@ impl LauncherPlugin for FilesPlugin {
     }
 }
 
-fn contains_ascii_icase(haystack: &str, needle_lower: &str) -> bool {
-    let n = needle_lower.as_bytes();
-    if n.is_empty() {
-        return true;
+fn query_packed_index(
+    index: &FileIndex,
+    media_filter: MediaFilter,
+    q: &str,
+    explicit: bool,
+    limit: usize,
+) -> Vec<(i32, usize)> {
+    if index.entries.is_empty() || limit == 0 {
+        return Vec::new();
     }
-    haystack
-        .as_bytes()
-        .windows(n.len())
-        .any(|w| w.eq_ignore_ascii_case(n))
+
+    // Pre-check directory path matches ONCE per unique folder instead of per file.
+    let dir_matched: Vec<bool> = if q.is_empty() {
+        Vec::new()
+    } else {
+        index
+            .dirs
+            .iter()
+            .map(|d| d.path_lower.contains(q))
+            .collect()
+    };
+
+    let mut matches: Vec<(i32, usize)> = Vec::with_capacity(limit.saturating_mul(4).min(256));
+    let q_empty = q.is_empty();
+    let q_ext_candidate = !q_empty && q.len() <= 8 && !q.contains(' ');
+
+    for (idx, entry) in index.entries.iter().enumerate() {
+        if !media_filter.matches(entry.media_kind) {
+            continue;
+        }
+        let score = if q_empty {
+            if explicit { 620 } else { 350 }
+        } else {
+            let name_lower = index.entry_lower(entry);
+            if name_lower == q {
+                720
+            } else if name_lower.starts_with(q) {
+                640
+            } else if q_ext_candidate && index.entry_ext(entry) == q {
+                580
+            } else if name_lower.contains(q) {
+                520
+            } else if *dir_matched.get(entry.dir_id as usize).unwrap_or(&false) {
+                380
+            } else {
+                continue;
+            }
+        };
+        matches.push((score, idx));
+    }
+
+    if matches.is_empty() {
+        return matches;
+    }
+
+    let entries = &index.entries;
+    let cmp = |a: &(i32, usize), b: &(i32, usize)| {
+        b.0.cmp(&a.0)
+            .then_with(|| entries[b.1].modified_secs.cmp(&entries[a.1].modified_secs))
+    };
+
+    if matches.len() > limit {
+        matches.select_nth_unstable_by(limit - 1, cmp);
+        matches.truncate(limit);
+    }
+    matches.sort_unstable_by(cmp);
+    matches
 }
 
-fn scan_roots(roots: &[PathBuf]) -> Vec<FileEntry> {
-    let mut out = Vec::with_capacity(512);
-    let mut queue = std::collections::VecDeque::new();
-    for root in roots {
+fn normalize_exclude_rule(raw: &str) -> String {
+    raw.trim()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+fn is_dir_excluded(dir_name_lower: &str, full_path_lower: &str, rules: &[String]) -> bool {
+    for rule in rules {
+        if rule.contains('\\') {
+            if full_path_lower == rule
+                || (full_path_lower.starts_with(rule.as_str())
+                    && full_path_lower.as_bytes().get(rule.len()) == Some(&b'\\'))
+                || full_path_lower.ends_with(&format!("\\{rule}"))
+            {
+                return true;
+            }
+        } else if dir_name_lower == rule {
+            return true;
+        }
+    }
+    false
+}
+
+fn join_dir_name(dir: &str, name: &str) -> String {
+    let mut out = String::with_capacity(dir.len() + 1 + name.len());
+    out.push_str(dir);
+    if !dir.ends_with('\\') && !dir.ends_with('/') {
+        out.push('\\');
+    }
+    out.push_str(name);
+    out
+}
+
+fn intern_ext(
+    exts: &mut Vec<String>,
+    ext_map: &mut HashMap<String, u16>,
+    exts_bytes: &mut usize,
+    ext: &str,
+) -> u16 {
+    if let Some(&id) = ext_map.get(ext) {
+        return id;
+    }
+    if exts.len() >= u16::MAX as usize {
+        return 0;
+    }
+    let id = exts.len() as u16;
+    let owned = ext.to_string();
+    *exts_bytes += owned.capacity();
+    exts.push(owned.clone());
+    ext_map.insert(owned, id);
+    id
+}
+
+fn scan_roots(cfg: &FileIndexConfig) -> FileIndex {
+    let mut idx = FileIndex::default();
+    idx.exts.push(String::new()); // 0 = no extension
+    let mut ext_map: HashMap<String, u16> = HashMap::with_capacity(128);
+    ext_map.insert(String::new(), 0);
+
+    let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::new();
+    for root in &cfg.roots {
         queue.push_back((root.clone(), 0usize));
     }
+
     while let Some((dir, depth)) = queue.pop_front() {
-        if out.len() >= MAX_INDEXED_FILES || depth > MAX_DEPTH {
+        if idx.entries.len() >= cfg.max_files {
+            idx.truncated_by_files = true;
+            break;
+        }
+        if idx.estimated_ram_bytes() >= cfg.max_ram_bytes {
+            idx.truncated_by_ram = true;
+            break;
+        }
+        if depth > cfg.max_depth {
             continue;
         }
         let Ok(rd) = fs::read_dir(&dir) else {
             continue;
         };
-        let parent = dir.to_string_lossy().into_owned();
+
+        let dir_str = dir.to_string_lossy().into_owned();
+        let dir_lower = dir_str.replace('/', "\\").to_ascii_lowercase();
+        let mut dir_id_opt: Option<u32> = None;
+
         for item in rd.flatten() {
-            if out.len() >= MAX_INDEXED_FILES {
+            if idx.entries.len() >= cfg.max_files {
+                idx.truncated_by_files = true;
                 break;
             }
+            if (idx.entries.len() & 0xFF) == 0 && idx.estimated_ram_bytes() >= cfg.max_ram_bytes {
+                idx.truncated_by_ram = true;
+                break;
+            }
+
             let Ok(ft) = item.file_type() else {
                 continue;
             };
             let path = item.path();
             if ft.is_dir() {
-                if depth < MAX_DEPTH {
-                    let dir_name = item.file_name().to_string_lossy().to_ascii_lowercase();
-                    if !IGNORED_DIRS.contains(&dir_name.as_str()) {
+                if depth < cfg.max_depth {
+                    let dir_name_lower = item.file_name().to_string_lossy().to_ascii_lowercase();
+                    let full_lower = path
+                        .to_string_lossy()
+                        .replace('/', "\\")
+                        .to_ascii_lowercase();
+                    if !is_dir_excluded(&dir_name_lower, &full_lower, &cfg.exclude_dirs) {
                         queue.push_back((path, depth + 1));
                     }
                 }
@@ -453,26 +698,83 @@ fn scan_roots(roots: &[PathBuf]) -> Vec<FileEntry> {
                     continue;
                 };
                 let name = item.file_name().to_string_lossy().into_owned();
+                if name.len() > u16::MAX as usize {
+                    continue;
+                }
                 let name_lower = name.to_ascii_lowercase();
-                let ext = path
+                if name_lower.len() > u16::MAX as usize {
+                    continue;
+                }
+                if idx.names_slab.len() + name.len() > u32::MAX as usize
+                    || idx.lower_slab.len() + name_lower.len() > u32::MAX as usize
+                {
+                    idx.truncated_by_ram = true;
+                    break;
+                }
+
+                let dir_id = match dir_id_opt {
+                    Some(id) => id,
+                    None => {
+                        if idx.dirs.len() >= u32::MAX as usize {
+                            idx.truncated_by_ram = true;
+                            break;
+                        }
+                        let id = idx.dirs.len() as u32;
+                        idx.dirs_bytes += dir_str.capacity() + dir_lower.capacity();
+                        idx.dirs.push(DirEntry {
+                            path: dir_str.clone(),
+                            path_lower: dir_lower.clone(),
+                        });
+                        dir_id_opt = Some(id);
+                        id
+                    }
+                };
+
+                let ext_str = path
                     .extension()
                     .map(|e| e.to_string_lossy().to_ascii_lowercase())
                     .unwrap_or_default();
-                let media_kind = MediaKind::from_ext(&ext);
-                out.push(FileEntry {
-                    name,
-                    name_lower,
-                    path: path.to_string_lossy().into_owned(),
-                    parent: parent.clone(),
-                    ext,
+                let media_kind = MediaKind::from_ext(&ext_str);
+                let ext_id = intern_ext(&mut idx.exts, &mut ext_map, &mut idx.exts_bytes, &ext_str);
+
+                let name_off = idx.names_slab.len() as u32;
+                let name_len = name.len() as u16;
+                idx.names_slab.push_str(&name);
+
+                let lower_off = idx.lower_slab.len() as u32;
+                let lower_len = name_lower.len() as u16;
+                idx.lower_slab.push_str(&name_lower);
+
+                let modified_secs = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+
+                idx.entries.push(PackedFileEntry {
+                    dir_id,
+                    name_off,
+                    name_len,
+                    lower_off,
+                    lower_len,
+                    ext_id,
                     media_kind,
                     size: meta.len(),
-                    modified: meta.modified().ok(),
+                    modified_secs,
                 });
             }
         }
     }
-    out
+
+    idx.entries.shrink_to_fit();
+    idx.names_slab.shrink_to_fit();
+    idx.lower_slab.shrink_to_fit();
+    idx.dirs.shrink_to_fit();
+    idx.exts.shrink_to_fit();
+    idx.last_scan = Some(Instant::now());
+    idx.initialized = true;
+    idx
 }
 
 fn is_text_extension(ext: &str) -> bool {
@@ -515,23 +817,21 @@ fn is_text_extension(ext: &str) -> bool {
 }
 
 fn read_text_preview(
-    entry: &FileEntry,
+    path: &str,
+    name: &str,
+    ext: &str,
+    size: u64,
     file_type: &str,
     size_label: &str,
     modified_label: &str,
 ) -> Option<InlineControl> {
-    if entry.size > MAX_PREVIEW_BYTES || !is_text_extension(&entry.ext) {
+    if size > MAX_PREVIEW_BYTES || !is_text_extension(ext) {
         return None;
     }
-    // Avoid blocking on OneDrive Files On-Demand / cloud placeholders (OFFLINE | RECALL_ON_DATA_ACCESS).
-    use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
-    const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
-    let attrs = fs::metadata(&entry.path).ok()?.file_attributes();
-    if (attrs & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)) != 0 {
+    if is_cloud_placeholder(path) {
         return None;
     }
-    let mut file = File::open(&entry.path).ok()?;
+    let mut file = File::open(path).ok()?;
     let mut buf = [0u8; 4096];
     let n = file.read(&mut buf).ok()?;
     let slice = &buf[..n];
@@ -554,7 +854,7 @@ fn read_text_preview(
         })
         .collect();
     Some(InlineControl::FilePreview {
-        title: entry.name.clone(),
+        title: name.to_string(),
         file_type: file_type.to_string(),
         size_label: size_label.to_string(),
         modified_label: modified_label.to_string(),
@@ -578,15 +878,11 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// Format `SystemTime` as `YYYY-MM-DD` (UTC) using Howard Hinnant's civil-from-days formula.
-fn format_system_time(time: Option<SystemTime>) -> String {
-    let Some(t) = time else {
+/// Format Unix epoch seconds as `YYYY-MM-DD` (UTC) using Howard Hinnant's civil-from-days formula.
+fn format_unix_secs(secs: u64) -> String {
+    if secs == 0 {
         return "Unknown".to_string();
-    };
-    let secs = t
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    }
     let days = (secs / 86_400) as i64 + 719_468;
     let era = if days >= 0 { days } else { days - 146_096 } / 146_097;
     let doe = (days - era * 146_097) as u64;
@@ -605,7 +901,10 @@ fn is_cloud_placeholder(path: &str) -> bool {
     const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
     const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
     fs::metadata(path)
-        .map(|m| (m.file_attributes() & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)) != 0)
+        .map(|m| {
+            (m.file_attributes() & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS))
+                != 0
+        })
         .unwrap_or(true)
 }
 
@@ -732,17 +1031,31 @@ mod tests {
 
     #[test]
     fn media_filter_prefixes_match_images_videos_audio_and_all_media() {
-        assert_eq!(parse_media_query("img sunset"), (MediaFilter::Image, "sunset", true));
+        assert_eq!(
+            parse_media_query("img sunset"),
+            (MediaFilter::Image, "sunset", true)
+        );
         assert_eq!(parse_media_query("images"), (MediaFilter::Image, "", true));
-        assert_eq!(parse_media_query("vid demo"), (MediaFilter::Video, "demo", true));
-        assert_eq!(parse_media_query("audio intro"), (MediaFilter::Audio, "intro", true));
-        assert_eq!(parse_media_query("media"), (MediaFilter::AllMedia, "", true));
-        assert_eq!(parse_media_query("notes.md"), (MediaFilter::Any, "notes.md", false));
+        assert_eq!(
+            parse_media_query("vid demo"),
+            (MediaFilter::Video, "demo", true)
+        );
+        assert_eq!(
+            parse_media_query("audio intro"),
+            (MediaFilter::Audio, "intro", true)
+        );
+        assert_eq!(
+            parse_media_query("media"),
+            (MediaFilter::AllMedia, "", true)
+        );
+        assert_eq!(
+            parse_media_query("notes.md"),
+            (MediaFilter::Any, "notes.md", false)
+        );
     }
 
     #[test]
     fn reads_png_gif_bmp_and_jpeg_dimensions() {
-        // Minimal PNG header (1920x1080)
         let mut png = vec![0u8; 24];
         png[0..8].copy_from_slice(b"\x89PNG\r\n\x1A\n");
         png[12..16].copy_from_slice(b"IHDR");
@@ -750,18 +1063,118 @@ mod tests {
         png[20..24].copy_from_slice(&1080u32.to_be_bytes());
         assert_eq!(parse_image_dimensions(&png), Some((1920, 1080)));
 
-        // Minimal GIF89a header (640x480)
         let mut gif = vec![0u8; 10];
         gif[0..6].copy_from_slice(b"GIF89a");
         gif[6..8].copy_from_slice(&640u16.to_le_bytes());
         gif[8..10].copy_from_slice(&480u16.to_le_bytes());
         assert_eq!(parse_image_dimensions(&gif), Some((640, 480)));
 
-        // Minimal JPEG SOI + SOF0 (2560x1440)
         let mut jpg = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08];
         jpg.extend_from_slice(&1440u16.to_be_bytes());
         jpg.extend_from_slice(&2560u16.to_be_bytes());
         jpg.extend_from_slice(&[0x03, 0x01, 0x11, 0x00]);
         assert_eq!(parse_image_dimensions(&jpg), Some((2560, 1440)));
+    }
+
+    #[test]
+    fn exclude_rules_match_names_and_full_paths() {
+        let rules = vec![
+            normalize_exclude_rule("node_modules"),
+            normalize_exclude_rule("C:/Users/Test/Downloads/Temp/"),
+            normalize_exclude_rule("projects\\cache"),
+        ];
+        assert!(is_dir_excluded(
+            "node_modules",
+            "c:\\dev\\app\\node_modules",
+            &rules
+        ));
+        assert!(is_dir_excluded(
+            "temp",
+            "c:\\users\\test\\downloads\\temp",
+            &rules
+        ));
+        assert!(is_dir_excluded(
+            "sub",
+            "c:\\users\\test\\downloads\\temp\\sub",
+            &rules
+        ));
+        assert!(is_dir_excluded(
+            "cache",
+            "d:\\work\\projects\\cache",
+            &rules
+        ));
+        assert!(!is_dir_excluded(
+            "photos",
+            "c:\\users\\test\\pictures\\photos",
+            &rules
+        ));
+    }
+
+    #[test]
+    fn packed_index_100k_files_stays_compact_and_fast() {
+        let mut idx = FileIndex::default();
+        idx.exts = vec![
+            "".to_string(),
+            "png".to_string(),
+            "mp4".to_string(),
+            "md".to_string(),
+            "mp3".to_string(),
+        ];
+        for d in 0..2_000u32 {
+            let p = format!("C:\\Users\\Demo\\Pictures\\Album_{d:04}");
+            let pl = p.to_ascii_lowercase();
+            idx.dirs_bytes += p.capacity() + pl.capacity();
+            idx.dirs.push(DirEntry {
+                path: p,
+                path_lower: pl,
+            });
+        }
+        for i in 0..100_000u32 {
+            let ext_id = if i == 77_777 { 1 } else { ((i % 4) + 1) as u16 };
+            let ext = &idx.exts[ext_id as usize];
+            let name = if i == 77_777 {
+                "Sunset_Hero_Banner.png".to_string()
+            } else {
+                format!("IMG_{i:06}_holiday.{ext}")
+            };
+            let lower = name.to_ascii_lowercase();
+            let name_off = idx.names_slab.len() as u32;
+            let name_len = name.len() as u16;
+            idx.names_slab.push_str(&name);
+            let lower_off = idx.lower_slab.len() as u32;
+            let lower_len = lower.len() as u16;
+            idx.lower_slab.push_str(&lower);
+            idx.entries.push(PackedFileEntry {
+                dir_id: i % 2_000,
+                name_off,
+                name_len,
+                lower_off,
+                lower_len,
+                ext_id,
+                media_kind: MediaKind::from_ext(ext),
+                size: 1024 * 64,
+                modified_secs: 1_750_000_000 + i as u64,
+            });
+        }
+        idx.entries.shrink_to_fit();
+        idx.names_slab.shrink_to_fit();
+        idx.lower_slab.shrink_to_fit();
+        idx.dirs.shrink_to_fit();
+
+        let ram_mb = idx.estimated_ram_bytes() as f64 / (1024.0 * 1024.0);
+        assert!(
+            ram_mb < 12.0,
+            "100k packed files used {ram_mb:.2} MB (expected < 12 MB)"
+        );
+
+        let t0 = Instant::now();
+        let hits = query_packed_index(&idx, MediaFilter::Image, "sunset_hero", true, 8);
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].1, 77_777);
+        assert!(
+            elapsed_ms < 25.0,
+            "100k packed query took {elapsed_ms:.2} ms (expected < 25 ms)"
+        );
     }
 }

@@ -1,6 +1,13 @@
 #![windows_subsystem = "windows"]
 
+use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+use windows::core::w;
+
 fn main() {
+    unsafe {
+        let _ = SetCurrentProcessExplicitAppUserModelID(w!("Guz.Launcher"));
+    }
+
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--perf-smoke") {
         let out_path = args
