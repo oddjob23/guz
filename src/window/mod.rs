@@ -65,9 +65,6 @@ pub const DEFAULT_WIDTH_DP: f32 = 680.0;
 pub const WM_APP_SELECT_CATEGORY: u32 = 0x8011;
 /// Posted internally to wake the blocking `GetMessageW` idle loop.
 pub const WM_APP_WAKE: u32 = 0x8012;
-/// Win32 timer ID driving calm 4 Hz refreshes while the Perf HUD is visible and idle.
-pub const TIMER_PERF_HUD: usize = 1;
-const PERF_HUD_INTERVAL_MS: u32 = 250;
 /// Win32 timer ID driving input caret blink matching system `GetCaretBlinkTime()`.
 pub const TIMER_CARET_BLINK: usize = 2;
 /// Win32 one-shot timer ID deferring `trim_working_set()` until 45 s of tray idle.
@@ -91,8 +88,6 @@ pub const WM_APP_SETTINGS_SPACE: u32 = 0x8019;
 pub const WM_APP_EXEC_SECONDARY: u32 = 0x801A;
 /// Emitted through `on_app_message` when the 45 s idle working-set trim timer fires.
 pub const WM_APP_IDLE_TRIM: u32 = 0x801B;
-/// Emitted through `on_app_message` on the 4 Hz Perf HUD refresh timer.
-pub const WM_APP_PERF_HUD_TICK: u32 = 0x801C;
 
 static FOREGROUND_NOTIFY_HWND: AtomicIsize = AtomicIsize::new(0);
 
@@ -313,20 +308,6 @@ pub fn wake_message_loop_hwnd(hwnd: HWND) {
     }
     unsafe {
         let _ = PostMessageW(Some(hwnd), WM_APP_WAKE, WPARAM(0), LPARAM(0));
-    }
-}
-
-/// Starts or stops the calm 4 Hz timer used to refresh the Perf HUD without busy-spinning.
-pub fn set_perf_hud_timer(hwnd: HWND, enabled: bool) {
-    if hwnd.is_invalid() {
-        return;
-    }
-    unsafe {
-        if enabled {
-            let _ = SetTimer(Some(hwnd), TIMER_PERF_HUD, PERF_HUD_INTERVAL_MS, None);
-        } else {
-            let _ = KillTimer(Some(hwnd), TIMER_PERF_HUD);
-        }
     }
 }
 
@@ -870,9 +851,6 @@ impl WindowHost {
                                             TrayAction::ResetPosition => {
                                                 WindowCommand::ResetPosition
                                             }
-                                            TrayAction::TogglePerfHud => {
-                                                WindowCommand::TogglePerfHud
-                                            }
                                             TrayAction::ReloadConfig => WindowCommand::ReloadConfig,
                                             TrayAction::Quit => WindowCommand::Quit,
                                             TrayAction::TogglePause => unreachable!(),
@@ -1067,14 +1045,6 @@ unsafe extern "system" fn wndproc(
             LRESULT(0)
         }
         WM_TIMER => {
-            if wparam.0 == TIMER_PERF_HUD {
-                state.push(PendingEvent::AppMessage(
-                    WM_APP_PERF_HUD_TICK,
-                    WPARAM(0),
-                    LPARAM(0),
-                ));
-                return LRESULT(0);
-            }
             if wparam.0 == TIMER_CARET_BLINK {
                 state.push(PendingEvent::AppMessage(
                     WM_APP_CARET_BLINK,
@@ -1335,7 +1305,6 @@ fn handle_key(hwnd: HWND, state: &HostState, vk: u16, ctrl: bool, shift: bool, a
     const VK_7: u16 = b'7' as u16;
     const VK_C: u16 = b'C' as u16;
     const VK_O: u16 = b'O' as u16;
-    const VK_P: u16 = b'P' as u16;
     const VK_V: u16 = b'V' as u16;
     const VK_X: u16 = b'X' as u16;
     const VK_Y: u16 = b'Y' as u16;
@@ -1349,10 +1318,6 @@ fn handle_key(hwnd: HWND, state: &HostState, vk: u16, ctrl: bool, shift: bool, a
             }
             VK_C => {
                 state.push(PendingEvent::Command(WindowCommand::ExecuteCopyPath));
-                return true;
-            }
-            VK_P => {
-                state.push(PendingEvent::Command(WindowCommand::TogglePerfHud));
                 return true;
             }
             VK_Z => {

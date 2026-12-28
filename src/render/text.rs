@@ -55,7 +55,6 @@ pub struct TextFormats {
     pub keycap: IDWriteTextFormat,
     pub preview_title: IDWriteTextFormat,
     pub hero_value: IDWriteTextFormat,
-    pub mono_hud: IDWriteTextFormat,
     pub mono_code: IDWriteTextFormat,
     pub tabular_typo: IDWriteTypography,
     /// Precomputed pill widths for `Category::PILLS` (zero per-frame DirectWrite layout churn).
@@ -106,7 +105,6 @@ impl TextFormats {
         let keycap = create_fmt(&factory, text_family, DWRITE_FONT_WEIGHT_MEDIUM, 10.5)?;
         let preview_title = create_fmt(&factory, display_family, DWRITE_FONT_WEIGHT_SEMI_BOLD, 16.5)?;
         let hero_value = create_fmt(&factory, display_family, DWRITE_FONT_WEIGHT_BOLD, 38.0)?;
-        let mono_hud = create_fmt(&factory, mono_family, DWRITE_FONT_WEIGHT_REGULAR, 10.5)?;
         let mono_code = create_fmt(&factory, mono_family, DWRITE_FONT_WEIGHT_REGULAR, 11.5)?;
 
         unsafe {
@@ -152,7 +150,6 @@ impl TextFormats {
             keycap,
             preview_title,
             hero_value,
-            mono_hud,
             mono_code,
             tabular_typo,
             pill_widths: [46.0; Category::PILLS.len()],

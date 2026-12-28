@@ -10,13 +10,55 @@ use crate::core::{
     ActionKind, Category, Color, InlineControl, LayoutOption, ResultItem, ThemeTokens, UiMode,
     UiState,
 };
-use crate::perf::PerfSnapshot;
 use crate::render::HitLayout;
 use crate::render::icon_atlas::{IconAtlas, draw_builtin_icon, draw_builtin_icon_styled};
-use crate::render::perf_hud::StackBuf;
 use crate::render::surface::{to_d2d_color, with_alpha};
 use crate::render::text::TextFormats;
-use core::fmt::Write as _;
+use core::fmt::{self, Write as _};
+
+/// Fixed-capacity stack string buffer enabling zero heap allocations inside frame ticks.
+struct StackBuf<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackBuf<N> {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            buf: [0u8; N],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        // Only valid UTF-8 is appended via fmt::Write.
+        unsafe { core::str::from_utf8_unchecked(&self.buf[..self.len]) }
+    }
+}
+
+impl<const N: usize> fmt::Write for StackBuf<N> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let bytes = s.as_bytes();
+        let avail = N.saturating_sub(self.len);
+        if bytes.len() <= avail {
+            self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+            self.len += bytes.len();
+            Ok(())
+        } else {
+            let mut end = avail;
+            while end > 0 && !s.is_char_boundary(end) {
+                end -= 1;
+            }
+            if end > 0 {
+                self.buf[self.len..self.len + end].copy_from_slice(&bytes[..end]);
+                self.len += end;
+            }
+            Err(fmt::Error)
+        }
+    }
+}
 use windows::Foundation::Numerics::{Matrix3x2, Vector2};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{
@@ -2184,8 +2226,7 @@ pub fn draw_monitor_control(
     );
 }
 
-/// Renders the clean Settings & Hotkey Guard view (`UiMode::Settings`),
-/// matching `guz_settings_hotkey_guard_hud` 1:1.
+/// Renders the clean Settings & Hotkey Guard view (`UiMode::Settings`).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_settings(
     dc: &ID2D1DeviceContext,
@@ -2193,7 +2234,6 @@ pub fn draw_settings(
     formats: &TextFormats,
     tokens: &ThemeTokens,
     state: &UiState,
-    _perf: &PerfSnapshot,
     width_dp: f32,
     card_h_dp: f32,
     hit: &mut HitLayout,
@@ -2252,8 +2292,7 @@ pub fn draw_settings(
         return;
     }
 
-    // Reserve clean headroom when Perf HUD is docked in top-right of the Settings card.
-    let rows_top = list_rect.top + if state.show_perf_hud { 100.0 } else { 62.0 };
+    let rows_top = list_rect.top + 62.0;
     let avail_h = (list_rect.bottom - rows_top - 6.0).max(40.0);
     let count = state.plugin_toggles.len();
     let row_h = (avail_h / (count as f32)).clamp(38.0, 56.0);
@@ -2413,7 +2452,6 @@ pub fn draw_footer(
         UiMode::Settings => &[
             ("↑↓", "Navigate"),
             ("Space", "Toggle"),
-            ("Ctrl+Shift+P", "HUD"),
             ("Esc", "Close"),
         ],
         UiMode::Clipboard => &[

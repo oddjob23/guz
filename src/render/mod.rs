@@ -4,19 +4,16 @@
 
 pub mod components;
 pub mod icon_atlas;
-pub mod perf_hud;
 pub mod surface;
 pub mod text;
 
 use crate::animate::AnimationState;
 use crate::core::{Category, UiMode, UiState};
-use crate::perf::{PerfSnapshot, SPARKLINE_LEN};
 use crate::render::components::{
     ROW_H, compute_category_pill_rect, draw_card_shell, draw_category_strip, draw_footer,
     draw_monitor_control, draw_search_bar, draw_search_body, draw_settings,
 };
 use crate::render::icon_atlas::IconAtlas;
-use crate::render::perf_hud::draw_perf_hud;
 use crate::render::surface::D2DSurface;
 use crate::render::text::TextFormats;
 use windows::Win32::Foundation::HWND;
@@ -124,7 +121,6 @@ pub struct Renderer {
     last_mode: UiMode,
     last_selected: usize,
     last_category: Category,
-    sparkline_scratch: [f32; SPARKLINE_LEN],
     synthetic_hit: HitLayout,
 }
 
@@ -159,7 +155,6 @@ impl Renderer {
             last_mode: UiMode::Compact,
             last_selected: 0,
             last_category: Category::All,
-            sparkline_scratch: [0.0; SPARKLINE_LEN],
             synthetic_hit: HitLayout::default(),
         })
     }
@@ -259,65 +254,31 @@ impl Renderer {
 
     /// Renders and presents one frame at native refresh rate (`D2DSurface` guarantees
     /// exact 1:1 waitable latency-token pairing even when the caller pre-waited).
-    pub fn render_frame(
-        &mut self,
-        state: &UiState,
-        perf: &PerfSnapshot,
-        sparkline: &[f32; SPARKLINE_LEN],
-        hit_layout: &mut HitLayout,
-    ) -> bool {
+    pub fn render_frame(&mut self, state: &UiState, hit_layout: &mut HitLayout) -> bool {
         self.surface.wait_for_frame_latency(16);
-        if state.show_perf_hud {
-            self.sparkline_scratch.copy_from_slice(sparkline);
-        }
-        self.render_internal(state, perf, hit_layout, 1)
+        self.render_internal(state, hit_layout, 1)
     }
 
     /// Renders and presents Frame 0 with `sync_interval = 0` immediately before `SWP_SHOWWINDOW`
     /// so DWM's first visible composition pass never flashes a stale previous-session frame.
-    pub fn present_initial_frame(
-        &mut self,
-        state: &UiState,
-        perf: &PerfSnapshot,
-        sparkline: &[f32; SPARKLINE_LEN],
-        hit_layout: &mut HitLayout,
-    ) -> bool {
+    pub fn present_initial_frame(&mut self, state: &UiState, hit_layout: &mut HitLayout) -> bool {
         self.surface.wait_for_frame_latency(16);
-        if state.show_perf_hud {
-            self.sparkline_scratch.copy_from_slice(sparkline);
-        }
-        self.render_internal(state, perf, hit_layout, 0)
+        self.render_internal(state, hit_layout, 0)
     }
 
-    /// Draws and presents an uncapped synthetic frame (including Perf HUD) for `--perf-smoke`.
-    pub fn draw_synthetic_perf_frame(
-        &mut self,
-        state: &UiState,
-        perf: &PerfSnapshot,
-        sparkline: &[f32; SPARKLINE_LEN],
-    ) {
-        if state.show_perf_hud {
-            self.sparkline_scratch.copy_from_slice(sparkline);
-        }
+    /// Draws and presents an uncapped synthetic frame for `--perf-smoke`.
+    pub fn draw_synthetic_perf_frame(&mut self, state: &UiState) {
         let mut hit = core::mem::take(&mut self.synthetic_hit);
-        let _ = self.render_internal(state, perf, &mut hit, 0);
+        let _ = self.render_internal(state, &mut hit, 0);
         self.synthetic_hit = hit;
     }
 
     /// Pre-warms D3D11/D2D1/DirectWrite pipelines while the overlay HWND is still hidden
     /// so the user's first `Alt+Space` wake hits warm GPU shaders and glyph caches.
-    pub fn warmup_pipeline(
-        &mut self,
-        state: &UiState,
-        perf: &PerfSnapshot,
-        sparkline: &[f32; SPARKLINE_LEN],
-    ) {
+    pub fn warmup_pipeline(&mut self, state: &UiState) {
         self.surface.wait_for_frame_latency(16);
-        if state.show_perf_hud {
-            self.sparkline_scratch.copy_from_slice(sparkline);
-        }
         let mut hit = core::mem::take(&mut self.synthetic_hit);
-        let _ = self.render_internal(state, perf, &mut hit, 0);
+        let _ = self.render_internal(state, &mut hit, 0);
         self.synthetic_hit = hit;
         self.anim.pause_clock();
     }
@@ -325,7 +286,6 @@ impl Renderer {
     fn render_internal(
         &mut self,
         state: &UiState,
-        perf: &PerfSnapshot,
         hit_layout: &mut HitLayout,
         sync_interval: u32,
     ) -> bool {
@@ -457,7 +417,6 @@ impl Renderer {
                         &self.formats,
                         &tokens,
                         state,
-                        perf,
                         width_dp,
                         card_h_dp,
                         hit_layout,
@@ -471,20 +430,6 @@ impl Renderer {
                 &self.formats,
                 &tokens,
                 state,
-                width_dp,
-                card_h_dp,
-            );
-        }
-
-        if state.show_perf_hud {
-            draw_perf_hud(
-                dc,
-                brush,
-                &self.formats,
-                &tokens,
-                state.mode,
-                perf,
-                &self.sparkline_scratch,
                 width_dp,
                 card_h_dp,
             );

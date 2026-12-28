@@ -19,6 +19,5 @@ fn main() {
         return;
     }
 
-    let show_perf_hud = args.iter().any(|a| a == "--perf-hud");
-    guz::app::run_interactive(show_perf_hud);
+    guz::app::run_interactive();
 }

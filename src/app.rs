@@ -17,7 +17,7 @@ use crate::indexer::{Indexer, IndexerConfig, build_synthetic_index, path_bins::P
 use crate::launch::{copy_text_to_clipboard, launch_target, move_to_recycle_bin, reveal_in_explorer};
 use crate::matcher::{FrecencyStore, FuzzyMatcher};
 use crate::perf::{
-    FrameTracker, ProcessSampler, SPARKLINE_LEN, SmokeBreakdown, qpc_frequency, qpc_now_ticks,
+    FrameTracker, ProcessSampler, SmokeBreakdown, qpc_frequency, qpc_now_ticks,
     snapshot_to_json_extended, ticks_to_ms, trim_working_set,
 };
 use crate::plugins::PluginManager;
@@ -26,16 +26,15 @@ use crate::settings::{AppConfig, MonitorProfileConfig, ThemeMode, load_config, l
 use crate::window::{
     DEFAULT_WIDTH_DP, HotkeyRegistration, WM_APP_CARET_BLINK, WM_APP_ENTER_UP,
     WM_APP_EXEC_SECONDARY, WM_APP_HOTKEY_GUARD_CHANGED, WM_APP_IDLE_TRIM, WM_APP_OPEN_SETTINGS,
-    WM_APP_PERF_HUD_TICK, WM_APP_SELECT_CATEGORY, WM_APP_SETTINGS_SPACE, WM_APP_SHIFT_TAB,
-    WindowCallbacks, WindowHost, acquire_single_instance, active_monitor_geometry,
-    begin_window_drag_hwnd, clamp_window_origin, clear_hwnd_input, dpi_scale_for_hwnd,
-    enable_per_monitor_dpi_v2, hide_hwnd, is_hotkey_manual_paused_hwnd, is_hwnd_visible,
-    move_hwnd_xy, register_hotkey_spec_hwnd, resize_hwnd_px, select_all_hwnd_input,
-    set_backdrop_hwnd, set_caret_blink_timer, set_hotkey_guard_config_hwnd, set_hwnd_input,
-    set_idle_trim_timer, set_perf_hud_timer, set_prefer_horizontal_adjust_hwnd,
-    set_settings_mode_hwnd, set_suppress_focus_hide_hwnd, show_hwnd_at_origin,
-    show_hwnd_with_monitor, system_is_dark, toggle_hotkey_manual_pause_hwnd, tokens_for_mode,
-    wake_message_loop_hwnd,
+    WM_APP_SELECT_CATEGORY, WM_APP_SETTINGS_SPACE, WM_APP_SHIFT_TAB, WindowCallbacks, WindowHost,
+    acquire_single_instance, active_monitor_geometry, begin_window_drag_hwnd, clamp_window_origin,
+    clear_hwnd_input, dpi_scale_for_hwnd, enable_per_monitor_dpi_v2, hide_hwnd,
+    is_hotkey_manual_paused_hwnd, is_hwnd_visible, move_hwnd_xy, register_hotkey_spec_hwnd,
+    resize_hwnd_px, select_all_hwnd_input, set_backdrop_hwnd, set_caret_blink_timer,
+    set_hotkey_guard_config_hwnd, set_hwnd_input, set_idle_trim_timer,
+    set_prefer_horizontal_adjust_hwnd, set_settings_mode_hwnd, set_suppress_focus_hide_hwnd,
+    show_hwnd_at_origin, show_hwnd_with_monitor, system_is_dark, toggle_hotkey_manual_pause_hwnd,
+    tokens_for_mode, wake_message_loop_hwnd,
 };
 
 const MAX_VISIBLE_ROWS: usize = 6;
@@ -63,9 +62,7 @@ pub struct GuzApp {
     plugins: PluginManager,
     frame_tracker: FrameTracker,
     sampler: ProcessSampler,
-    sparkline_buf: [f32; SPARKLINE_LEN],
     icon_drain_buf: Vec<IconTile>,
-    last_hud_sample: Instant,
     toast_until: Option<Instant>,
     width_dp: f32,
     dpi_scale: f32,
@@ -82,7 +79,6 @@ impl GuzApp {
         host: &mut WindowHost,
         config: AppConfig,
         monitor_profiles: Vec<MonitorProfileConfig>,
-        start_with_perf_hud: bool,
         probe_only_monitor: bool,
     ) -> windows::core::Result<Self> {
         let hwnd = host.hwnd();
@@ -141,7 +137,6 @@ impl GuzApp {
         state.is_dark = initial_tokens.is_dark;
         state.theme_tokens = initial_tokens;
         state.use_acrylic = config.use_acrylic;
-        state.show_perf_hud = start_with_perf_hud;
         state.plugin_toggles = build_settings_toggles_from(&plugins, &config, hwnd);
         state.hotkey_label = hotkey_label;
         state.monitor_status = plugins.monitor_snapshot();
@@ -160,9 +155,7 @@ impl GuzApp {
             plugins,
             frame_tracker: FrameTracker::new(mon.refresh_hz),
             sampler: ProcessSampler::new(),
-            sparkline_buf: [0.0; SPARKLINE_LEN],
             icon_drain_buf: Vec::with_capacity(16),
-            last_hud_sample: Instant::now() - Duration::from_secs(1),
             toast_until: None,
             width_dp,
             dpi_scale,
@@ -175,9 +168,7 @@ impl GuzApp {
         };
         app.recompute_results();
         // Compile D3D11/D2D1/DirectWrite pipelines while hidden so the first Alt+Space wake is fast.
-        let warmup_metrics = app.sampler.last();
-        let warmup_snap = app.frame_tracker.snapshot(&warmup_metrics);
-        app.renderer.warmup_pipeline(&app.state, &warmup_snap, &app.sparkline_buf);
+        app.renderer.warmup_pipeline(&app.state);
         Ok(app)
     }
 
@@ -268,19 +259,9 @@ impl GuzApp {
         self.recompute_results();
 
         // Present Frame 0 BEFORE revealing the HWND so DWM never flashes a stale previous-session frame.
-        let metrics = self.sampler.last();
-        let snap = if self.state.show_perf_hud || self.state.mode == UiMode::Settings {
-            self.frame_tracker.copy_sparkline(&mut self.sparkline_buf);
-            self.frame_tracker.snapshot(&metrics)
-        } else {
-            crate::perf::PerfSnapshot::default()
-        };
-        let still_animating = self.renderer.present_initial_frame(
-            &self.state,
-            &snap,
-            &self.sparkline_buf,
-            &mut self.hit_layout,
-        );
+        let still_animating = self
+            .renderer
+            .present_initial_frame(&self.state, &mut self.hit_layout);
 
         if let Some((ox, oy)) = custom_origin {
             show_hwnd_at_origin(self.hwnd, &mon, ox, oy, self.width_dp, target_h_dp);
@@ -289,9 +270,6 @@ impl GuzApp {
         }
         self.frame_tracker.mark_frame_presented();
         set_caret_blink_timer(self.hwnd, true);
-        if self.state.show_perf_hud {
-            set_perf_hud_timer(self.hwnd, true);
-        }
         self.force_dirty = still_animating;
         if still_animating {
             wake_message_loop_hwnd(self.hwnd);
@@ -366,7 +344,6 @@ impl GuzApp {
 
     fn finish_hide(&mut self) {
         set_caret_blink_timer(self.hwnd, false);
-        set_perf_hud_timer(self.hwnd, false);
         hide_hwnd(self.hwnd);
         self.frame_tracker.pause_idle();
         let _ = self.frecency.save_if_dirty();
@@ -875,13 +852,6 @@ impl GuzApp {
         }
     }
 
-    fn maybe_sample_hud_metrics(&mut self) {
-        if self.state.show_perf_hud && self.last_hud_sample.elapsed() >= Duration::from_millis(250) {
-            let _ = self.sampler.sample();
-            self.last_hud_sample = Instant::now();
-        }
-    }
-
     fn request_selected_file_preview(&self) {
         if let Some(item) = self.state.results.get(self.state.selected_index)
             && item.plugin_id == "files"
@@ -909,7 +879,6 @@ impl GuzApp {
 
     pub fn shutdown(&mut self) {
         set_caret_blink_timer(self.hwnd, false);
-        set_perf_hud_timer(self.hwnd, false);
         set_idle_trim_timer(self.hwnd, false);
         self.icons.shutdown();
         self.indexer.shutdown();
@@ -1048,15 +1017,6 @@ impl WindowCallbacks for GuzApp {
             WindowCommand::ExecuteElevated => self.execute_action(ActionKind::RunElevated),
             WindowCommand::ExecuteReveal => self.execute_action(ActionKind::Reveal),
             WindowCommand::ExecuteCopyPath => self.execute_action(ActionKind::CopyPath),
-            WindowCommand::TogglePerfHud => {
-                self.state.show_perf_hud = !self.state.show_perf_hud;
-                if self.state.show_perf_hud {
-                    let _ = self.sampler.sample();
-                    self.last_hud_sample = Instant::now();
-                }
-                set_perf_hud_timer(self.hwnd, self.state.show_perf_hud && is_hwnd_visible(self.hwnd));
-                self.force_dirty = true;
-            }
             WindowCommand::ReloadConfig => self.reload_config(),
             WindowCommand::WindowMoved(x, y) => {
                 if self.config.remember_window_position {
@@ -1370,11 +1330,6 @@ impl WindowCallbacks for GuzApp {
                 self.state.monitor_status = self.plugins.monitor_snapshot();
                 self.force_dirty = true;
             }
-            WM_APP_PERF_HUD_TICK => {
-                if is_hwnd_visible(self.hwnd) && self.state.show_perf_hud {
-                    self.force_dirty = true;
-                }
-            }
             WM_APP_IDLE_TRIM => {
                 if !is_hwnd_visible(self.hwnd) {
                     self.renderer.clear_text_caches();
@@ -1447,7 +1402,6 @@ impl WindowCallbacks for GuzApp {
         }
 
         self.maybe_clear_toast();
-        self.maybe_sample_hud_metrics();
 
         // Short-circuit idle hover / no-op events so settled mouse movement costs 0 FPS.
         if !self.force_dirty && !self.renderer.is_animating() && self.hold_delete.is_none() {
@@ -1469,20 +1423,9 @@ impl WindowCallbacks for GuzApp {
             }
         }
 
-        let metrics = self.sampler.last();
-        let snap = if self.state.show_perf_hud || self.state.mode == UiMode::Settings {
-            self.frame_tracker.copy_sparkline(&mut self.sparkline_buf);
-            self.frame_tracker.snapshot(&metrics)
-        } else {
-            crate::perf::PerfSnapshot::default()
-        };
-
-        let still_animating = self.renderer.render_frame(
-            &self.state,
-            &snap,
-            &self.sparkline_buf,
-            &mut self.hit_layout,
-        );
+        let still_animating = self
+            .renderer
+            .render_frame(&self.state, &mut self.hit_layout);
         self.frame_tracker.mark_frame_presented();
         self.force_dirty = false;
 
@@ -1606,7 +1549,7 @@ fn indexer_config_from(cfg: &AppConfig) -> IndexerConfig {
 }
 
 /// Interactive desktop application entry point.
-pub fn run_interactive(start_with_perf_hud: bool) {
+pub fn run_interactive() {
     enable_per_monitor_dpi_v2();
     let Some(_instance_guard) = acquire_single_instance() else {
         return;
@@ -1619,7 +1562,7 @@ pub fn run_interactive(start_with_perf_hud: bool) {
     let Ok(mut host) = WindowHost::create(is_dark, config.use_acrylic) else {
         return;
     };
-    let Ok(mut app) = GuzApp::new(&mut host, config, profiles, start_with_perf_hud, false) else {
+    let Ok(mut app) = GuzApp::new(&mut host, config, profiles, false) else {
         return;
     };
 
@@ -1648,7 +1591,7 @@ pub fn run_perf_smoke(out_path: &str) {
         return;
     };
     host.set_suppress_focus_hide(true);
-    let Ok(mut app) = GuzApp::new(&mut host, config, profiles, true, true) else {
+    let Ok(mut app) = GuzApp::new(&mut host, config, profiles, true) else {
         return;
     };
     let startup_warmup_ms = ticks_to_ms(qpc_now_ticks() - startup_start, app.qpc_freq) as f32;
@@ -1688,18 +1631,14 @@ pub fn run_perf_smoke(out_path: &str) {
     app.renderer.snap_height_dp(UiMode::Search.target_height_dp());
     app.renderer.anim.trigger_preview_fade();
 
-    // 3. Render 120 real Direct2D frames exercising springs + glass + Perf HUD
+    // 3. Render 120 real Direct2D frames exercising springs + glass
     app.frame_tracker.reset_samples();
-    let mut perf_buf = [0.0f32; SPARKLINE_LEN];
     for i in 0..120usize {
         if i % 18 == 0 && !app.state.results.is_empty() {
             app.state.selected_index = (app.state.selected_index + 1) % app.state.results.len();
             app.renderer.anim.trigger_preview_fade();
         }
-        let metrics = app.sampler.last();
-        let snap = app.frame_tracker.snapshot(&metrics);
-        app.frame_tracker.copy_sparkline(&mut perf_buf);
-        app.renderer.draw_synthetic_perf_frame(&app.state, &snap, &perf_buf);
+        app.renderer.draw_synthetic_perf_frame(&app.state);
         app.frame_tracker.mark_frame_presented();
     }
 

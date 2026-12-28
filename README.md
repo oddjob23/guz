@@ -44,7 +44,6 @@ Built with pure Win32 + Direct2D + DirectWrite + DirectComposition: **no Electro
 | `Hold Enter` (on Delete action) | Press-and-hold 0.75 s to move file/broken shortcut to Recycle Bin |
 | `Ctrl + C` / `Ctrl + O` | Copy selected text or target path / Reveal in Explorer |
 | `Ctrl + ,` or `guz settings` | Open Guz Settings & Hotkey Guard |
-| `Ctrl + Shift + P` | Toggle live Performance HUD sparkline |
 | `Esc` | Close drawer → clear query → hide overlay |
 
 ---
