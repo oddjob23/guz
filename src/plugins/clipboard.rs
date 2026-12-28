@@ -221,7 +221,8 @@ impl LauncherPlugin for ClipboardPlugin {
             }
             emitted += 1;
 
-            let (icon, badge_label, inline_control) = match &entry.kind {
+            let captured_label = format_relative_age(entry.captured_at);
+            let (icon, badge_label, kind_short, inline_control) = match &entry.kind {
                 ClipKind::Color {
                     rgba,
                     hex,
@@ -229,52 +230,53 @@ impl LauncherPlugin for ClipboardPlugin {
                     hsl,
                 } => (
                     IconRef::Color(*rgba),
-                    if entry.pinned { "Pinned · Color" } else { "Color" },
+                    if entry.pinned { "Pinned" } else { "Color" },
+                    "Hex color",
                     Some(InlineControl::ColorSwatch {
                         rgba: *rgba,
                         hex: hex.clone(),
                         rgb: rgb.clone(),
                         hsl: hsl.clone(),
-                        source: "Clipboard".to_string(),
+                        source: format!("Clipboard · {captured_label}"),
                     }),
                 ),
                 ClipKind::Url => (
                     IconRef::Builtin(BuiltinIcon::Link),
-                    if entry.pinned { "Pinned · Link" } else { "Link" },
-                    Some(InlineControl::FilePreview {
-                        title: entry.preview.clone(),
-                        file_type: "URL Link".to_string(),
-                        size_label: format!("{} chars", entry.text.chars().count()),
-                        modified_label: "Clipboard".to_string(),
-                        snippet_lines: wrap_preview_lines(&entry.text, 44, 10),
+                    if entry.pinned { "Pinned" } else { "URL" },
+                    "URL",
+                    Some(InlineControl::ClipboardPreview {
+                        kind_label: "URL".to_string(),
+                        captured_label: captured_label.clone(),
+                        snippet_lines: wrap_preview_lines(&entry.text, 44, 8),
                     }),
                 ),
                 ClipKind::Code => {
                     let snippet_lines: Vec<String> = entry
                         .text
                         .lines()
-                        .take(12)
+                        .take(10)
                         .map(|l| truncate_chars(l, 120))
                         .collect();
                     (
                         IconRef::Builtin(BuiltinIcon::Terminal),
-                        if entry.pinned { "Pinned · Code" } else { "Code" },
-                        Some(InlineControl::FilePreview {
-                            title: entry.preview.clone(),
-                            file_type: "Code Snippet".to_string(),
-                            size_label: format!("{} chars", entry.text.chars().count()),
-                            modified_label: "Clipboard".to_string(),
+                        if entry.pinned { "Pinned" } else { "Code" },
+                        "Code snippet",
+                        Some(InlineControl::ClipboardPreview {
+                            kind_label: "Code".to_string(),
+                            captured_label: captured_label.clone(),
                             snippet_lines,
                         }),
                     )
                 }
                 ClipKind::Text => {
-                    let inline = Some(InlineControl::FilePreview {
-                        title: entry.preview.clone(),
-                        file_type: "Text".to_string(),
-                        size_label: format!("{} chars", entry.text.chars().count()),
-                        modified_label: "Clipboard".to_string(),
-                        snippet_lines: wrap_preview_lines(&entry.text, 44, 12),
+                    let inline = Some(InlineControl::ClipboardPreview {
+                        kind_label: if entry.pinned {
+                            "Pinned".to_string()
+                        } else {
+                            "Text".to_string()
+                        },
+                        captured_label: captured_label.clone(),
+                        snippet_lines: wrap_preview_lines(&entry.text, 44, 10),
                     });
                     (
                         IconRef::Builtin(if entry.pinned {
@@ -283,6 +285,7 @@ impl LauncherPlugin for ClipboardPlugin {
                             BuiltinIcon::Clipboard
                         }),
                         if entry.pinned { "Pinned" } else { "Text" },
+                        "Text",
                         inline,
                     )
                 }
@@ -308,7 +311,7 @@ impl LauncherPlugin for ClipboardPlugin {
                     shortcut: "Del",
                     kind: ActionKind::Remove,
                     badge: None,
-                    icon: BuiltinIcon::Warning,
+                    icon: BuiltinIcon::Trash,
                 },
             ];
             if matches!(entry.kind, ClipKind::Url) {
@@ -327,11 +330,7 @@ impl LauncherPlugin for ClipboardPlugin {
             let base_score = if entry.pinned { 880 } else { 760 };
             let score = base_score - (idx as i32).min(64);
             let lines = entry.text.lines().count();
-            let subtitle = if lines > 1 {
-                format!("{badge_label} · {lines} lines")
-            } else {
-                format!("{badge_label} · {} chars", entry.text.chars().count())
-            };
+            let subtitle = format!("{captured_label} · {kind_short}");
 
             out.push(ResultItem {
                 id: format!("cb:{}", entry.id),
@@ -412,6 +411,22 @@ impl LauncherPlugin for ClipboardPlugin {
                 }
             }
         }
+    }
+}
+
+fn format_relative_age(ts: SystemTime) -> String {
+    let secs = SystemTime::now()
+        .duration_since(ts)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if secs < 45 {
+        "Just now".to_string()
+    } else if secs < 3600 {
+        format!("{}m ago", (secs / 60).max(1))
+    } else if secs < 86_400 {
+        format!("{}h ago", secs / 3600)
+    } else {
+        format!("{}d ago", secs / 86_400)
     }
 }
 

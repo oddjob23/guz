@@ -2,7 +2,7 @@
 
 #![allow(dead_code)]
 
-use crate::core::{Color, ThemeTokens};
+use crate::core::{Color, ThemeTokens, UiMode};
 use crate::perf::{PerfSnapshot, SPARKLINE_LEN};
 use crate::render::surface::{to_d2d_color, with_alpha};
 use crate::render::text::TextFormats;
@@ -64,12 +64,14 @@ impl<const N: usize> fmt::Write for StackBuf<N> {
     }
 }
 
-/// Renders the compact corner Perf HUD below the search bar using zero heap allocations.
+/// Renders the compact corner Perf HUD using zero heap allocations.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_perf_hud(
     dc: &ID2D1DeviceContext,
     brush: &ID2D1SolidColorBrush,
     formats: &TextFormats,
     tokens: &ThemeTokens,
+    mode: UiMode,
     perf: &PerfSnapshot,
     sparkline: &[f32; SPARKLINE_LEN],
     width_dp: f32,
@@ -98,10 +100,16 @@ pub fn draw_perf_hud(
         tokens.danger
     };
 
-    let hud_w = 236.0f32.min((width_dp - 28.0).max(160.0));
-    let hud_h = 114.0;
-    let x = (width_dp - hud_w - 14.0).max(12.0);
-    let y = 66.0;
+    let hud_w = 198.0f32.min((width_dp - 32.0).max(160.0));
+    let hud_h = 84.0;
+    let x = match mode {
+        UiMode::Settings => (width_dp - hud_w - 28.0).max(16.0),
+        _ => (width_dp - hud_w - 16.0).max(12.0),
+    };
+    let y = match mode {
+        UiMode::Settings => 82.0,
+        _ => (height_dp - 36.0 - hud_h - 10.0).max(66.0),
+    };
     let rect = D2D_RECT_F {
         left: x,
         top: y,
@@ -127,14 +135,14 @@ pub fn draw_perf_hud(
     let inner_l = x + pad;
     let inner_r = x + hud_w - pad;
 
-    // Row 1: status dot + FPS + target Hz.
+    // Row 1: green status dot + FPS + target Hz.
     let dot = D2D1_ELLIPSE {
         point: Vector2 {
             x: inner_l + 3.5,
             y: y + 14.0,
         },
-        radiusX: 3.2,
-        radiusY: 3.2,
+        radiusX: 3.0,
+        radiusY: 3.0,
     };
     let dot_c = to_d2d_color(fps_color);
     unsafe {
@@ -152,7 +160,7 @@ pub fn draw_perf_hud(
         D2D_RECT_F {
             left: inner_l + 11.0,
             top: y + 6.0,
-            right: inner_r - 68.0,
+            right: inner_r - 56.0,
             bottom: y + 22.0,
         },
         tokens.text_primary,
@@ -167,22 +175,18 @@ pub fn draw_perf_hud(
         &formats.mono_hud,
         line.as_str(),
         D2D_RECT_F {
-            left: inner_r - 66.0,
+            left: inner_r - 56.0,
             top: y + 6.0,
             right: inner_r,
             bottom: y + 22.0,
         },
-        tokens.accent,
+        tokens.text_secondary,
         DWRITE_TEXT_ALIGNMENT_TRAILING,
     );
 
-    // Row 2: avg / p95 / p99 ms
+    // Row 2: avg / p95 ms
     line.clear();
-    let _ = write!(
-        line,
-        "avg {:.1}  p95 {:.1}  p99 {:.1} ms",
-        perf.avg_frame_ms, perf.p95_ms, perf.p99_ms
-    );
+    let _ = write!(line, "avg {:.1}  p95 {:.1} ms", perf.avg_frame_ms, perf.p95_ms);
     formats.draw_text(
         dc,
         brush,
@@ -197,12 +201,12 @@ pub fn draw_perf_hud(
         tokens.text_secondary,
     );
 
-    // Row 3: RAM WS / Priv MB + CPU %
+    // Row 3: RAM MB + CPU %
     line.clear();
     let _ = write!(
         line,
-        "RAM {:.1}/{:.1} MB   CPU {:.1}%",
-        perf.working_set_mb, perf.private_mb, perf.cpu_percent
+        "RAM {:.1} MB  CPU {:.1}%",
+        perf.working_set_mb, perf.cpu_percent
     );
     formats.draw_text(
         dc,
@@ -218,33 +222,8 @@ pub fn draw_perf_hud(
         tokens.text_secondary,
     );
 
-    // Row 4: Query µs + Wake ms + Jank count
-    line.clear();
-    let _ = write!(
-        line,
-        "Q {:.0}us  W {:.1}ms  Jank {}",
-        perf.query_us, perf.wake_to_frame_ms, perf.jank_frames
-    );
-    formats.draw_text(
-        dc,
-        brush,
-        &formats.mono_hud,
-        line.as_str(),
-        D2D_RECT_F {
-            left: inner_l,
-            top: y + 51.0,
-            right: inner_r,
-            bottom: y + 66.0,
-        },
-        if perf.jank_frames == 0 {
-            tokens.text_muted
-        } else {
-            tokens.warning
-        },
-    );
-
-    let spark_top = y + 72.0;
-    let spark_bottom = y + hud_h - 10.0;
+    let spark_top = y + 56.0;
+    let spark_bottom = y + hud_h - 8.0;
 
     // Real-time 60-bar frametime sparkline (max scale = 24 ms).
     let spark_h = (spark_bottom - spark_top).max(16.0);

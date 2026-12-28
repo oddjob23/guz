@@ -14,13 +14,13 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
-    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_TRIMMING,
-    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory,
-    IDWriteFactory, IDWriteFontCollection, IDWriteInlineObject, IDWriteTextFormat,
-    IDWriteTypography,
+    DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_REGULAR,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
+    DWRITE_TEXT_RANGE, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection,
+    IDWriteInlineObject, IDWriteTextFormat, IDWriteTypography,
 };
 use windows::core::{BOOL, PCWSTR, Result, w};
 
@@ -33,6 +33,7 @@ pub struct TextFormats {
     pub section: IDWriteTextFormat,
     pub badge: IDWriteTextFormat,
     pub keycap: IDWriteTextFormat,
+    pub preview_title: IDWriteTextFormat,
     pub hero_value: IDWriteTextFormat,
     pub mono_hud: IDWriteTextFormat,
     pub mono_code: IDWriteTextFormat,
@@ -71,15 +72,16 @@ impl TextFormats {
             w!("Consolas"),
         );
 
-        let query = create_fmt(&factory, display_family, DWRITE_FONT_WEIGHT_REGULAR, 20.0)?;
-        let title = create_fmt(&factory, text_family, DWRITE_FONT_WEIGHT_SEMI_BOLD, 14.0)?;
+        let query = create_fmt(&factory, display_family, DWRITE_FONT_WEIGHT_REGULAR, 20.5)?;
+        let title = create_fmt(&factory, text_family, DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.5)?;
         let subtitle = create_fmt(&factory, text_family, DWRITE_FONT_WEIGHT_REGULAR, 11.5)?;
         let section = create_fmt(&factory, text_family, DWRITE_FONT_WEIGHT_SEMI_BOLD, 10.5)?;
-        let badge = create_fmt(&factory, text_family, DWRITE_FONT_WEIGHT_MEDIUM, 11.0)?;
+        let badge = create_fmt(&factory, text_family, DWRITE_FONT_WEIGHT_MEDIUM, 11.5)?;
         let keycap = create_fmt(&factory, text_family, DWRITE_FONT_WEIGHT_MEDIUM, 10.5)?;
-        let hero_value = create_fmt(&factory, display_family, DWRITE_FONT_WEIGHT_SEMI_BOLD, 30.0)?;
+        let preview_title = create_fmt(&factory, display_family, DWRITE_FONT_WEIGHT_SEMI_BOLD, 16.5)?;
+        let hero_value = create_fmt(&factory, display_family, DWRITE_FONT_WEIGHT_BOLD, 38.0)?;
         let mono_hud = create_fmt(&factory, mono_family, DWRITE_FONT_WEIGHT_REGULAR, 10.5)?;
-        let mono_code = create_fmt(&factory, mono_family, DWRITE_FONT_WEIGHT_REGULAR, 11.0)?;
+        let mono_code = create_fmt(&factory, mono_family, DWRITE_FONT_WEIGHT_REGULAR, 11.5)?;
 
         unsafe {
             let _ = keycap.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -118,6 +120,7 @@ impl TextFormats {
             section,
             badge,
             keycap,
+            preview_title,
             hero_value,
             mono_hud,
             mono_code,

@@ -1186,6 +1186,12 @@ impl WindowCallbacks for GuzApp {
             }
             return;
         }
+        if let Some(cta_rect) = self.hit_layout.preview_cta
+            && HitLayout::contains(cta_rect, x_dp, y_dp)
+        {
+            self.execute_action(ActionKind::Primary);
+            return;
+        }
         if let Some(action_idx) = self.hit_layout.hit_action(x_dp, y_dp) {
             self.state.selected_action = action_idx;
             let is_remove = self

@@ -228,7 +228,7 @@ fn draw_color_swatch_icon(
     }
 }
 
-/// Draws a refined rounded icon tile with crisp geometric vector iconography.
+/// Draws a refined geometric vector icon (optionally inside a subtle rounded tile).
 pub fn draw_builtin_icon(
     dc: &ID2D1DeviceContext,
     brush: &ID2D1SolidColorBrush,
@@ -237,6 +237,21 @@ pub fn draw_builtin_icon(
     rect: D2D_RECT_F,
     tokens: &ThemeTokens,
 ) {
+    draw_builtin_icon_styled(dc, brush, stroke, kind, rect, tokens, false, None);
+}
+
+/// Draws a geometric vector icon with optional tile backdrop or custom foreground color.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_builtin_icon_styled(
+    dc: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    stroke: &ID2D1StrokeStyle,
+    kind: BuiltinIcon,
+    rect: D2D_RECT_F,
+    tokens: &ThemeTokens,
+    show_tile: bool,
+    fg_override: Option<Color>,
+) {
     let rt: &ID2D1RenderTarget = dc;
     let w = (rect.right - rect.left).max(1.0);
     let h = (rect.bottom - rect.top).max(1.0);
@@ -244,18 +259,18 @@ pub fn draw_builtin_icon(
     let cx = (rect.left + rect.right) * 0.5;
     let cy = (rect.top + rect.bottom) * 0.5;
 
-    let (tile_bg, fg) = match kind {
+    let (tile_bg, default_fg) = match kind {
         BuiltinIcon::Calc | BuiltinIcon::Monitor | BuiltinIcon::Window | BuiltinIcon::Link => {
             (tokens.accent_soft, tokens.accent)
         }
-        BuiltinIcon::Power => (with_alpha(tokens.danger, 0.18), tokens.danger),
+        BuiltinIcon::Power | BuiltinIcon::Trash => (with_alpha(tokens.danger, 0.16), tokens.danger),
         BuiltinIcon::Warning => (with_alpha(tokens.warning, 0.18), tokens.warning),
         BuiltinIcon::Shield => (with_alpha(tokens.success, 0.18), tokens.success),
-        BuiltinIcon::Terminal => (
+        BuiltinIcon::Terminal | BuiltinIcon::Keyboard | BuiltinIcon::Globe => (
             if tokens.is_dark {
                 Color::rgba(255, 255, 255, 0.08)
             } else {
-                Color::rgba(15, 23, 42, 0.07)
+                Color::rgba(15, 23, 42, 0.06)
             },
             tokens.text_primary,
         ),
@@ -268,23 +283,26 @@ pub fn draw_builtin_icon(
             tokens.text_secondary,
         ),
     };
+    let fg = fg_override.unwrap_or(default_fg);
 
-    let tile_rr = D2D1_ROUNDED_RECT {
-        rect,
-        radiusX: (s * 0.26).clamp(5.0, 12.0),
-        radiusY: (s * 0.26).clamp(5.0, 12.0),
-    };
-    let tile_c = to_d2d_color(tile_bg);
     let fg_c = to_d2d_color(fg);
-    let sw = (s * 0.052).clamp(1.25, 2.1);
+    let sw = (s * 0.056).clamp(1.25, 2.0);
 
     unsafe {
-        brush.SetColor(&tile_c);
-        rt.FillRoundedRectangle(&tile_rr, brush);
+        if show_tile {
+            let tile_rr = D2D1_ROUNDED_RECT {
+                rect,
+                radiusX: (s * 0.26).clamp(5.0, 12.0),
+                radiusY: (s * 0.26).clamp(5.0, 12.0),
+            };
+            let tile_c = to_d2d_color(tile_bg);
+            brush.SetColor(&tile_c);
+            rt.FillRoundedRectangle(&tile_rr, brush);
+        }
         brush.SetColor(&fg_c);
     }
 
-    let u = s * 0.27;
+    let u = s * if show_tile { 0.27 } else { 0.34 };
     match kind {
         BuiltinIcon::App => {
             let g = u * 0.22;
@@ -544,6 +562,65 @@ pub fn draw_builtin_icon(
                 radiusY: sw * 0.58,
             };
             unsafe { rt.FillEllipse(&dot, brush) };
+        }
+        BuiltinIcon::Trash => {
+            // Crisp trash can matching the Action Drawer Hold-to-Delete row.
+            line(rt, brush, stroke, sw, cx - u * 0.84, cy - u * 0.54, cx + u * 0.84, cy - u * 0.54);
+            line(rt, brush, stroke, sw, cx - u * 0.34, cy - u * 0.54, cx - u * 0.26, cy - u * 0.88);
+            line(rt, brush, stroke, sw, cx - u * 0.26, cy - u * 0.88, cx + u * 0.26, cy - u * 0.88);
+            line(rt, brush, stroke, sw, cx + u * 0.26, cy - u * 0.88, cx + u * 0.34, cy - u * 0.54);
+            line(rt, brush, stroke, sw, cx - u * 0.64, cy - u * 0.54, cx - u * 0.52, cy + u * 0.88);
+            line(rt, brush, stroke, sw, cx - u * 0.52, cy + u * 0.88, cx + u * 0.52, cy + u * 0.88);
+            line(rt, brush, stroke, sw, cx + u * 0.52, cy + u * 0.88, cx + u * 0.64, cy - u * 0.54);
+            line(rt, brush, stroke, sw * 0.85, cx - u * 0.20, cy - u * 0.20, cx - u * 0.16, cy + u * 0.54);
+            line(rt, brush, stroke, sw * 0.85, cx + u * 0.20, cy - u * 0.20, cx + u * 0.16, cy + u * 0.54);
+        }
+        BuiltinIcon::Keyboard => {
+            // Minimalist keyboard outline with key dots + spacebar matching guz-hero.png.
+            let rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: cx - u * 1.02,
+                    top: cy - u * 0.66,
+                    right: cx + u * 1.02,
+                    bottom: cy + u * 0.66,
+                },
+                radiusX: u * 0.22,
+                radiusY: u * 0.22,
+            };
+            unsafe { rt.DrawRoundedRectangle(&rr, brush, sw, stroke) };
+            for &kx in &[-0.64f32, -0.22, 0.22, 0.64] {
+                line(
+                    rt,
+                    brush,
+                    stroke,
+                    sw * 0.9,
+                    cx + u * (kx - 0.08),
+                    cy - u * 0.22,
+                    cx + u * (kx + 0.08),
+                    cy - u * 0.22,
+                );
+            }
+            line(rt, brush, stroke, sw * 0.9, cx - u * 0.52, cy + u * 0.24, cx + u * 0.52, cy + u * 0.24);
+        }
+        BuiltinIcon::Globe => {
+            // Crisp globe wireframe for Language & Region items.
+            let outer = D2D1_ELLIPSE {
+                point: Vector2 { x: cx, y: cy },
+                radiusX: u * 0.88,
+                radiusY: u * 0.88,
+            };
+            let meridian = D2D1_ELLIPSE {
+                point: Vector2 { x: cx, y: cy },
+                radiusX: u * 0.42,
+                radiusY: u * 0.88,
+            };
+            unsafe {
+                rt.DrawEllipse(&outer, brush, sw, stroke);
+                rt.DrawEllipse(&meridian, brush, sw * 0.85, stroke);
+            }
+            line(rt, brush, stroke, sw * 0.85, cx - u * 0.86, cy, cx + u * 0.86, cy);
+            line(rt, brush, stroke, sw * 0.8, cx - u * 0.72, cy - u * 0.42, cx + u * 0.72, cy - u * 0.42);
+            line(rt, brush, stroke, sw * 0.8, cx - u * 0.72, cy + u * 0.42, cx + u * 0.72, cy + u * 0.42);
         }
     }
 }

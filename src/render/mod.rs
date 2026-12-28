@@ -32,6 +32,7 @@ pub struct HitLayout {
     pub result_rows: Vec<(usize, D2D_RECT_F)>,
     pub action_rows: Vec<(usize, D2D_RECT_F)>,
     pub option_pills: Vec<(usize, D2D_RECT_F)>,
+    pub preview_cta: Option<D2D_RECT_F>,
     pub active_slider: Option<D2D_RECT_F>,
     pub monitor_sliders: [(D2D_RECT_F, i32, i32); 3],
     pub monitor_inputs: Vec<(usize, D2D_RECT_F)>,
@@ -48,6 +49,7 @@ impl HitLayout {
         self.result_rows.clear();
         self.action_rows.clear();
         self.option_pills.clear();
+        self.preview_cta = None;
         self.active_slider = None;
         self.monitor_sliders = [(D2D_RECT_F::default(), 0, 100); 3];
         self.monitor_inputs.clear();
@@ -319,11 +321,16 @@ impl Renderer {
         let sel_rel_row = state.selected_index.saturating_sub(state.scroll_offset);
         self.anim.set_selection_y((sel_rel_row as f32) * ROW_H);
 
-        if state.active_category != self.last_category || !self.anim.is_animating() {
+        let effective_category = if state.mode == UiMode::MonitorControl {
+            Category::Monitor
+        } else {
+            state.active_category
+        };
+        if effective_category != self.last_category || !self.anim.is_animating() {
             let (cx, cw) =
-                compute_category_pill_rect(&self.formats, state.active_category, self.width_dp);
+                compute_category_pill_rect(&self.formats, effective_category, self.width_dp);
             self.anim.set_category_rect(cx, cw);
-            self.last_category = state.active_category;
+            self.last_category = effective_category;
         }
 
         let animating = self.anim.step_qpc();
@@ -351,6 +358,7 @@ impl Renderer {
         let dc = self.surface.begin_draw();
         let brush = self.surface.brush();
         let stroke = self.surface.round_stroke();
+        let sparkle = self.surface.sparkle_geo();
 
         draw_card_shell(dc, brush, &border_brush, &tokens, width_dp, card_h_dp);
 
@@ -359,6 +367,7 @@ impl Renderer {
             dc,
             brush,
             stroke,
+            sparkle,
             &self.formats,
             &tokens,
             state,
@@ -376,7 +385,7 @@ impl Renderer {
                         brush,
                         &self.formats,
                         &tokens,
-                        state.active_category,
+                        effective_category,
                         &self.anim,
                         width_dp,
                         hit_layout,
@@ -396,6 +405,16 @@ impl Renderer {
                     );
                 }
                 UiMode::MonitorControl => {
+                    draw_category_strip(
+                        dc,
+                        brush,
+                        &self.formats,
+                        &tokens,
+                        Category::Monitor,
+                        &self.anim,
+                        width_dp,
+                        hit_layout,
+                    );
                     draw_monitor_control(
                         dc,
                         brush,
@@ -440,6 +459,7 @@ impl Renderer {
                 brush,
                 &self.formats,
                 &tokens,
+                state.mode,
                 perf,
                 &self.sparkline_scratch,
                 width_dp,

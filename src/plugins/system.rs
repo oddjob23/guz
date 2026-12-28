@@ -1,8 +1,8 @@
 //! Windows Settings deep links, power/utility commands, live process killer, and window switcher.
 
 use crate::core::{
-    ActionItem, ActionKind, BuiltinIcon, Category, ExecOutcome, IconRef, LauncherPlugin,
-    QueryCtx, ResultItem, UiMode,
+    ActionItem, ActionKind, BuiltinIcon, Category, ExecOutcome, IconRef, InlineControl,
+    LauncherPlugin, QueryCtx, ResultItem, UiMode,
 };
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -100,7 +100,7 @@ const STATIC_SHORTCUTS: &[WindowsShortcut] = &[
         alternate: Some("Left Alt + Shift"),
         keywords: "language keyboard layout input switch ime qwertz qwerty typing locale shortcut shortcuts hotkey hotkeys",
         target: "ms-settings:regionlanguage",
-        icon: BuiltinIcon::Settings,
+        icon: BuiltinIcon::Keyboard,
     },
     WindowsShortcut {
         id: "sys:sc-snip",
@@ -310,7 +310,7 @@ const STATIC_COMMANDS: &[StaticSystemCmd] = &[
         subtitle: "Windows display/screen language, preferred languages, and regional format",
         keywords: "language display screen language region locale country format preferred keyboard input",
         target: "ms-settings:regionlanguage",
-        icon: BuiltinIcon::Settings,
+        icon: BuiltinIcon::Globe,
         badge: "Settings",
         shortcut: Some("Win + Space (switch keyboard layout)"),
         can_elevate: false,
@@ -322,7 +322,7 @@ const STATIC_COMMANDS: &[StaticSystemCmd] = &[
         subtitle: "Keyboard input languages, spell check, autocorrect, and typing settings",
         keywords: "typing keyboard language layout spell check autocorrect input ime",
         target: "ms-settings:typing",
-        icon: BuiltinIcon::Settings,
+        icon: BuiltinIcon::Keyboard,
         badge: "Settings",
         shortcut: Some("Win + Space · Left Alt + Shift"),
         can_elevate: false,
@@ -334,7 +334,7 @@ const STATIC_COMMANDS: &[StaticSystemCmd] = &[
         subtitle: "Sticky keys, filter keys, Print Screen, and keyboard shortcuts",
         keywords: "keyboard shortcuts sticky keys accessibility language input",
         target: "ms-settings:easeofaccess-keyboard",
-        icon: BuiltinIcon::Settings,
+        icon: BuiltinIcon::Keyboard,
         badge: "Settings",
         shortcut: None,
         can_elevate: false,
@@ -586,7 +586,7 @@ const STATIC_COMMANDS: &[StaticSystemCmd] = &[
         subtitle: "Permanently delete items in the Recycle Bin (asks for confirmation)",
         keywords: "empty recycle bin trash delete cleanup",
         target: "",
-        icon: BuiltinIcon::Warning,
+        icon: BuiltinIcon::Trash,
         badge: "Confirm",
         shortcut: None,
         can_elevate: false,
@@ -791,7 +791,11 @@ impl LauncherPlugin for SystemPlugin {
                     icon: IconRef::Builtin(sc.icon),
                     shortcut_hint: Some(sc.badge),
                     badge: Some(sc.badge.to_string()),
-                    inline_control: None,
+                    inline_control: Some(InlineControl::ShortcutHint {
+                        keys: sc.keys.to_string(),
+                        alternate: sc.alternate.map(str::to_string),
+                        description: sc.subtitle.to_string(),
+                    }),
                     preview_meta,
                     actions,
                 });

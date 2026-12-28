@@ -283,16 +283,16 @@ fn to_result_item(entry: &AppEntry, score: i32) -> ResultItem {
     }
 
     let remove_label = if entry.kind == AppKind::BrokenShortcut {
-        "Delete Broken Shortcut"
+        "Hold to Delete Shortcut"
     } else {
         "Uninstall App"
     };
     actions.push(ActionItem {
         label: remove_label,
-        shortcut: "Hold ↵",
+        shortcut: "",
         kind: ActionKind::Remove,
-        badge: Some("Hold".to_string()),
-        icon: BuiltinIcon::Warning,
+        badge: Some("Hold ↵".to_string()),
+        icon: BuiltinIcon::Trash,
     });
 
     ResultItem {

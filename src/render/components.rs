@@ -12,16 +12,17 @@ use crate::core::{
 };
 use crate::perf::PerfSnapshot;
 use crate::render::HitLayout;
-use crate::render::icon_atlas::{IconAtlas, draw_builtin_icon};
+use crate::render::icon_atlas::{IconAtlas, draw_builtin_icon, draw_builtin_icon_styled};
 use crate::render::perf_hud::StackBuf;
 use crate::render::surface::{to_d2d_color, with_alpha};
 use crate::render::text::TextFormats;
 use core::fmt::Write as _;
-use windows::Foundation::Numerics::Vector2;
+use windows::Foundation::Numerics::{Matrix3x2, Vector2};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ELLIPSE, D2D1_ROUNDED_RECT, ID2D1DeviceContext,
-    ID2D1LinearGradientBrush, ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    ID2D1LinearGradientBrush, ID2D1PathGeometry, ID2D1RenderTarget, ID2D1SolidColorBrush,
+    ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
@@ -29,21 +30,21 @@ use windows::Win32::Graphics::DirectWrite::{
 
 pub const CARD_RADIUS: f32 = 16.0;
 pub const SEARCH_BAR_H: f32 = 58.0;
-pub const PILL_STRIP_H: f32 = 38.0;
+pub const PILL_STRIP_H: f32 = 42.0;
 pub const ROW_H: f32 = 52.0;
-pub const FOOTER_H: f32 = 36.0;
-pub const OUTER_PAD: f32 = 12.0;
-pub const LIST_RATIO: f32 = 0.55;
+pub const FOOTER_H: f32 = 38.0;
+pub const OUTER_PAD: f32 = 14.0;
+pub const LIST_RATIO: f32 = 0.56;
 
 const DEFAULT_SNAP_LAYOUTS: [LayoutOption; 4] = [
     LayoutOption {
         id: "split_50_50",
-        label: "50/50 Split",
+        label: "50/50",
         panes: &[(0.0, 0.0, 0.5, 1.0), (0.5, 0.0, 0.5, 1.0)],
     },
     LayoutOption {
         id: "cols_3",
-        label: "3-Column",
+        label: "3-Col",
         panes: &[
             (0.0, 0.0, 0.333, 1.0),
             (0.333, 0.0, 0.334, 1.0),
@@ -52,12 +53,12 @@ const DEFAULT_SNAP_LAYOUTS: [LayoutOption; 4] = [
     },
     LayoutOption {
         id: "focus_70_30",
-        label: "70/30 Focus",
+        label: "70/30",
         panes: &[(0.0, 0.0, 0.7, 1.0), (0.7, 0.0, 0.3, 1.0)],
     },
     LayoutOption {
         id: "grid_2x2",
-        label: "2x2 Grid",
+        label: "2×2",
         panes: &[
             (0.0, 0.0, 0.5, 0.5),
             (0.5, 0.0, 0.5, 0.5),
@@ -77,11 +78,11 @@ pub fn compute_category_pill_rect(
     let max_r = width_dp - OUTER_PAD;
     for cat in Category::PILLS {
         let tw = formats.measure_text_width(cat.label(), &formats.badge);
-        let pill_w = (tw + 22.0).max(46.0);
+        let pill_w = (tw + 26.0).max(46.0);
         if cat == target {
             return (x, pill_w);
         }
-        x += pill_w + 6.0;
+        x += pill_w + 8.0;
         if x > max_r {
             break;
         }
@@ -159,11 +160,52 @@ pub fn draw_card_shell(
     }
 }
 
-/// Draws the top search bar with magnifying glass icon, query text, caret, and timing pill.
+/// Draws Guz's signature 4-point sparkle logo with companion micro-sparkles.
+fn draw_guz_sparkle(
+    dc: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    sparkle: &ID2D1PathGeometry,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    color: Color,
+) {
+    let rt: &ID2D1RenderTarget = dc;
+    let main_c = to_d2d_color(color);
+    let sub_c = to_d2d_color(with_alpha(color, 0.80));
+
+    let draw_star = |x: f32, y: f32, r: f32, c: &windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F| {
+        let m = Matrix3x2 {
+            m11: r,
+            m12: 0.0,
+            m21: 0.0,
+            m22: r,
+            m31: x,
+            m32: y,
+        };
+        unsafe {
+            dc.SetTransform(&m);
+            brush.SetColor(c);
+            rt.FillGeometry(sparkle, brush, None);
+        }
+    };
+
+    draw_star(cx, cy, radius, &main_c);
+    draw_star(cx + radius * 0.92, cy - radius * 0.72, radius * 0.34, &sub_c);
+    draw_star(cx + radius * 0.84, cy + radius * 0.76, radius * 0.28, &sub_c);
+
+    unsafe {
+        dc.SetTransform(&Matrix3x2::identity());
+    }
+}
+
+/// Draws the top search bar with Guz sparkle logo, query text, caret, and hotkey pill.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_search_bar(
     dc: &ID2D1DeviceContext,
     brush: &ID2D1SolidColorBrush,
-    stroke: &ID2D1StrokeStyle,
+    _stroke: &ID2D1StrokeStyle,
+    sparkle: &ID2D1PathGeometry,
     formats: &TextFormats,
     tokens: &ThemeTokens,
     state: &UiState,
@@ -180,51 +222,30 @@ pub fn draw_search_bar(
     };
     hit.search_bar = bar_rect;
 
-    // Magnifying glass vector glyph.
-    let gx = 28.0;
-    let gy = SEARCH_BAR_H * 0.5 - 1.0;
-    let glyph_c = to_d2d_color(if state.query.is_empty() {
-        tokens.text_muted
-    } else {
-        tokens.accent
-    });
-    let lens = D2D1_ELLIPSE {
-        point: Vector2 { x: gx, y: gy },
-        radiusX: 7.5,
-        radiusY: 7.5,
-    };
-    unsafe {
-        brush.SetColor(&glyph_c);
-        rt.DrawEllipse(&lens, brush, 1.8, stroke);
-        rt.DrawLine(
-            Vector2 {
-                x: gx + 5.6,
-                y: gy + 5.6,
-            },
-            Vector2 {
-                x: gx + 10.5,
-                y: gy + 10.5,
-            },
-            brush,
-            1.9,
-            stroke,
-        );
-    }
+    // Signature Guz 4-point sparkle logo in active Windows accent color.
+    draw_guz_sparkle(
+        dc,
+        brush,
+        sparkle,
+        26.5,
+        SEARCH_BAR_H * 0.5,
+        9.5,
+        tokens.accent,
+    );
 
-    // Reserve right-side space for query latency badge and optional status pill.
+    // Right-side hotkey badge (`Alt + Space`, or `Ctrl + ,` in Settings).
     let mut right_edge = width_dp - 16.0;
-    let pill_h = 22.0;
+    let pill_h = 24.0;
     let pill_y = (SEARCH_BAR_H - pill_h) * 0.5;
 
-    let mut qbuf = StackBuf::<32>::new();
-    if state.query_time_us >= 1000.0 {
-        let _ = write!(qbuf, "{:.1} ms", state.query_time_us / 1000.0);
-    } else if state.query_time_us > 0.0 {
-        let _ = write!(qbuf, "{:.0} µs", state.query_time_us);
+    let badge_lbl = if state.mode == UiMode::Settings {
+        "Ctrl + ,"
+    } else if state.hotkey_label.is_empty() {
+        "Alt + Space"
     } else {
-        let _ = write!(qbuf, "0 µs");
-    }
-    let qw = (formats.measure_text_width(qbuf.as_str(), &formats.keycap) + 14.0).max(46.0);
+        state.hotkey_label.as_str()
+    };
+    let qw = (formats.measure_text_width(badge_lbl, &formats.keycap) + 18.0).max(58.0);
     let q_rect = D2D_RECT_F {
         left: right_edge - qw,
         top: pill_y,
@@ -236,43 +257,19 @@ pub fn draw_search_bar(
         brush,
         formats,
         q_rect,
-        qbuf.as_str(),
+        badge_lbl,
         tokens.keycap_fill,
         tokens.keycap_border,
-        tokens.text_muted,
+        tokens.text_secondary,
         6.0,
     );
-    right_edge = q_rect.left - 8.0;
-
-    if let Some(status) = state.status_badge.as_deref() {
-        if !status.is_empty() {
-            let sw = (formats.measure_text_width(status, &formats.badge) + 16.0).min(130.0);
-            let s_rect = D2D_RECT_F {
-                left: right_edge - sw,
-                top: pill_y,
-                right: right_edge,
-                bottom: pill_y + pill_h,
-            };
-            draw_pill(
-                dc,
-                brush,
-                formats,
-                s_rect,
-                status,
-                tokens.accent_soft,
-                with_alpha(tokens.accent, 0.35),
-                tokens.accent,
-                6.0,
-            );
-            right_edge = s_rect.left - 8.0;
-        }
-    }
+    right_edge = q_rect.left - 10.0;
 
     // Query text or subtle placeholder.
     let text_rect = D2D_RECT_F {
-        left: 50.0,
+        left: 52.0,
         top: 6.0,
-        right: (right_edge - 6.0).max(80.0),
+        right: (right_edge - 4.0).max(80.0),
         bottom: SEARCH_BAR_H - 6.0,
     };
 
@@ -377,35 +374,25 @@ pub fn draw_category_strip(
 ) {
     let rt: &ID2D1RenderTarget = dc;
     let strip_top = SEARCH_BAR_H;
-    let pill_h = 24.0;
+    let pill_h = 26.0;
     let pill_y = strip_top + (PILL_STRIP_H - pill_h) * 0.5;
+    let pill_r = pill_h * 0.5;
 
-    // Sliding active highlight pill driven by spring physics.
-    let active_rect = D2D_RECT_F {
-        left: anim.category_x.value,
-        top: pill_y,
-        right: anim.category_x.value + anim.category_w.value.max(32.0),
-        bottom: pill_y + pill_h,
-    };
-    let active_rr = D2D1_ROUNDED_RECT {
-        rect: active_rect,
-        radiusX: 12.0,
-        radiusY: 12.0,
-    };
-    let active_bg = to_d2d_color(tokens.accent_soft);
-    let active_border = to_d2d_color(with_alpha(tokens.accent, 0.34));
-    unsafe {
-        brush.SetColor(&active_bg);
-        rt.FillRoundedRectangle(&active_rr, brush);
-        brush.SetColor(&active_border);
-        rt.DrawRoundedRectangle(&active_rr, brush, 1.0, None);
-    }
-
+    // Draw subtle capsule outlines for all pills first so inactive pills read as distinct chips.
     let mut x = OUTER_PAD + 2.0;
     let max_r = width_dp - OUTER_PAD;
+    let mut pill_rects: [(Category, D2D_RECT_F); 7] = [(Category::All, D2D_RECT_F::default()); 7];
+    let mut count = 0usize;
+    let inactive_bg = to_d2d_color(if tokens.is_dark {
+        Color::rgba(255, 255, 255, 0.05)
+    } else {
+        Color::rgba(255, 255, 255, 0.55)
+    });
+    let inactive_bd = to_d2d_color(tokens.keycap_border);
+
     for cat in Category::PILLS {
         let tw = formats.measure_text_width(cat.label(), &formats.badge);
-        let pill_w = (tw + 22.0).max(46.0);
+        let pill_w = (tw + 26.0).max(46.0);
         if x + pill_w > max_r {
             break;
         }
@@ -416,14 +403,54 @@ pub fn draw_category_strip(
             bottom: pill_y + pill_h,
         };
         hit.category_pills.push((cat, rect));
+        pill_rects[count] = (cat, rect);
+        count += 1;
 
+        if cat != active {
+            let rr = D2D1_ROUNDED_RECT {
+                rect,
+                radiusX: pill_r,
+                radiusY: pill_r,
+            };
+            unsafe {
+                brush.SetColor(&inactive_bg);
+                rt.FillRoundedRectangle(&rr, brush);
+                brush.SetColor(&inactive_bd);
+                rt.DrawRoundedRectangle(&rr, brush, 0.8, None);
+            }
+        }
+        x += pill_w + 8.0;
+    }
+
+    // Spring-gliding solid accent active capsule.
+    let active_rect = D2D_RECT_F {
+        left: anim.category_x.value,
+        top: pill_y,
+        right: anim.category_x.value + anim.category_w.value.max(36.0),
+        bottom: pill_y + pill_h,
+    };
+    let active_rr = D2D1_ROUNDED_RECT {
+        rect: active_rect,
+        radiusX: pill_r,
+        radiusY: pill_r,
+    };
+    let active_bg = to_d2d_color(tokens.accent);
+    let active_border = to_d2d_color(with_alpha(tokens.on_accent(), 0.22));
+    unsafe {
+        brush.SetColor(&active_bg);
+        rt.FillRoundedRectangle(&active_rr, brush);
+        brush.SetColor(&active_border);
+        rt.DrawRoundedRectangle(&active_rr, brush, 0.8, None);
+    }
+
+    let on_acc = tokens.on_accent();
+    for &(cat, rect) in &pill_rects[..count] {
         let fg = if cat == active {
-            tokens.accent
+            on_acc
         } else {
             tokens.text_secondary
         };
         formats.draw_text_center(dc, brush, &formats.badge, cat.label(), rect, fg);
-        x += pill_w + 6.0;
     }
 
     draw_divider(rt, brush, 0.0, width_dp, strip_top + PILL_STRIP_H, tokens.divider);
@@ -443,21 +470,41 @@ pub fn draw_search_body(
     card_h_dp: f32,
     hit: &mut HitLayout,
 ) {
-    let content_top = list_top_dp(state.mode) + 4.0;
-    let content_bottom = (card_h_dp - FOOTER_H - 8.0).max(content_top + 40.0);
+    let rt: &ID2D1RenderTarget = dc;
+    let content_top = list_top_dp(state.mode) + 6.0;
+    let content_bottom = (card_h_dp - FOOTER_H - 12.0).max(content_top + 40.0);
     let split_x = ((width_dp - OUTER_PAD * 2.0) * LIST_RATIO).round() + OUTER_PAD;
+
+    // Subtle vertical hairline divider between result list and right preview card.
+    let vdiv_c = to_d2d_color(tokens.divider);
+    unsafe {
+        brush.SetColor(&vdiv_c);
+        rt.DrawLine(
+            Vector2 {
+                x: split_x,
+                y: SEARCH_BAR_H + PILL_STRIP_H,
+            },
+            Vector2 {
+                x: split_x,
+                y: card_h_dp - FOOTER_H,
+            },
+            brush,
+            1.0,
+            None,
+        );
+    }
 
     let list_rect = D2D_RECT_F {
         left: OUTER_PAD,
         top: content_top,
-        right: split_x - 8.0,
+        right: split_x - 10.0,
         bottom: content_bottom,
     };
     let preview_rect = D2D_RECT_F {
-        left: split_x + 4.0,
-        top: content_top,
+        left: split_x + 12.0,
+        top: content_top + 2.0,
         right: width_dp - OUTER_PAD,
-        bottom: content_bottom,
+        bottom: content_bottom - 2.0,
     };
 
     draw_result_list(
@@ -578,16 +625,16 @@ fn draw_result_list(
             rt.DrawRoundedRectangle(&sel_rr, brush, 0.75, None);
         }
 
-        // Crisp 2.5 px vertical accent bar on the left edge of the active row.
+        // Crisp 3 px vertical accent bar on the left edge of the active row.
         let bar_rr = D2D1_ROUNDED_RECT {
             rect: D2D_RECT_F {
                 left: sel_rect.left + 1.5,
-                top: sel_rect.top + 11.0,
-                right: sel_rect.left + 4.0,
-                bottom: sel_rect.bottom - 11.0,
+                top: sel_rect.top + 8.0,
+                right: sel_rect.left + 4.5,
+                bottom: sel_rect.bottom - 8.0,
             },
-            radiusX: 1.25,
-            radiusY: 1.25,
+            radiusX: 1.5,
+            radiusY: 1.5,
         };
         let acc_c = to_d2d_color(with_alpha(tokens.accent, alpha_mul));
         unsafe {
@@ -752,6 +799,7 @@ fn draw_preview_pane(
             badge,
             secondary,
         }) => {
+            let cx = (inner.left + inner.right) * 0.5;
             formats.draw_text_center(
                 dc,
                 brush,
@@ -759,9 +807,9 @@ fn draw_preview_pane(
                 expression,
                 D2D_RECT_F {
                     left: inner.left,
-                    top: inner.top + 28.0,
+                    top: inner.top + 32.0,
                     right: inner.right,
-                    bottom: inner.top + 48.0,
+                    bottom: inner.top + 52.0,
                 },
                 with_alpha(tokens.text_secondary, alpha),
             );
@@ -772,31 +820,30 @@ fn draw_preview_pane(
                 value,
                 D2D_RECT_F {
                     left: inner.left,
-                    top: inner.top + 56.0,
+                    top: inner.top + 60.0,
                     right: inner.right,
-                    bottom: inner.top + 106.0,
+                    bottom: inner.top + 116.0,
                 },
                 with_alpha(tokens.text_primary, alpha),
                 windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT_CENTER,
             );
             if let Some(b) = badge.as_deref() {
-                let bw = (formats.measure_text_width(b, &formats.badge) + 20.0).clamp(48.0, 160.0);
-                let cx = (inner.left + inner.right) * 0.5;
+                let bw = (formats.measure_text_width(b, &formats.badge) + 24.0).clamp(64.0, 176.0);
                 draw_pill(
                     dc,
                     brush,
                     formats,
                     D2D_RECT_F {
                         left: cx - bw * 0.5,
-                        top: inner.top + 114.0,
+                        top: inner.top + 124.0,
                         right: cx + bw * 0.5,
-                        bottom: inner.top + 136.0,
+                        bottom: inner.top + 148.0,
                     },
                     b,
                     tokens.accent_soft,
-                    with_alpha(tokens.accent, 0.34),
+                    with_alpha(tokens.accent, 0.36),
                     with_alpha(tokens.accent, alpha),
-                    11.0,
+                    12.0,
                 );
             }
             if let Some(sec) = secondary.as_deref() {
@@ -807,27 +854,34 @@ fn draw_preview_pane(
                     sec,
                     D2D_RECT_F {
                         left: inner.left,
-                        top: inner.top + 150.0,
+                        top: inner.top + 162.0,
                         right: inner.right,
-                        bottom: inner.top + 174.0,
+                        bottom: inner.top + 186.0,
                     },
-                    with_alpha(tokens.text_muted, alpha),
+                    with_alpha(tokens.text_secondary, alpha),
                 );
             }
-            draw_preview_meta(dc, brush, formats, tokens, &item.preview_meta, inner.left, inner.top + 190.0, inner.right, inner.bottom - 26.0, alpha);
-            formats.draw_text_center(
+            let cta_lbl = "↵ Copy Result";
+            let cta_w = (formats.measure_text_width(cta_lbl, &formats.badge) + 28.0).clamp(112.0, 168.0);
+            let cta_top = (inner.bottom - 44.0).max(inner.top + 198.0);
+            let cta_rect = D2D_RECT_F {
+                left: cx - cta_w * 0.5,
+                top: cta_top,
+                right: cx + cta_w * 0.5,
+                bottom: (cta_top + 32.0).min(inner.bottom - 4.0),
+            };
+            draw_pill(
                 dc,
                 brush,
-                &formats.section,
-                "Press Enter to copy result",
-                D2D_RECT_F {
-                    left: inner.left,
-                    top: inner.bottom - 22.0,
-                    right: inner.right,
-                    bottom: inner.bottom,
-                },
-                with_alpha(tokens.text_muted, alpha),
+                formats,
+                cta_rect,
+                cta_lbl,
+                tokens.keycap_fill,
+                tokens.keycap_border,
+                with_alpha(tokens.text_primary, alpha),
+                8.0,
             );
+            hit.preview_cta = Some(cta_rect);
         }
         Some(InlineControl::Slider {
             min,
@@ -1193,6 +1247,286 @@ fn draw_preview_pane(
             );
             draw_preview_meta(dc, brush, formats, tokens, &item.preview_meta, inner.left, grid_rect.bottom + 14.0, inner.right, inner.bottom, alpha);
         }
+        Some(InlineControl::ShortcutHint {
+            keys,
+            alternate,
+            description,
+        }) => {
+            let rt: &ID2D1RenderTarget = dc;
+            let icon_rect = D2D_RECT_F {
+                left: inner.left,
+                top: inner.top + 12.0,
+                right: inner.left + 32.0,
+                bottom: inner.top + 44.0,
+            };
+            atlas.draw_icon(dc, brush, stroke, &item.icon, icon_rect, tokens);
+
+            formats.draw_text_ellipsis(
+                dc,
+                brush,
+                &formats.preview_title,
+                &item.title,
+                D2D_RECT_F {
+                    left: inner.left,
+                    top: inner.top + 56.0,
+                    right: inner.right,
+                    bottom: inner.top + 84.0,
+                },
+                with_alpha(tokens.text_primary, alpha),
+            );
+
+            // Render separated rounded keycaps (e.g. [Win] + [Space]).
+            let mut kx = inner.left;
+            let ky = inner.top + 102.0;
+            let kh = 28.0;
+            for (idx, part) in keys.split('+').map(str::trim).filter(|s| !s.is_empty()).enumerate() {
+                if idx > 0 {
+                    let plus_w = 18.0;
+                    formats.draw_text_center(
+                        dc,
+                        brush,
+                        &formats.subtitle,
+                        "+",
+                        D2D_RECT_F {
+                            left: kx,
+                            top: ky,
+                            right: kx + plus_w,
+                            bottom: ky + kh,
+                        },
+                        with_alpha(tokens.text_muted, alpha),
+                    );
+                    kx += plus_w;
+                }
+                let kw = (formats.measure_text_width(part, &formats.badge) + 20.0).max(34.0);
+                if kx + kw > inner.right {
+                    break;
+                }
+                draw_keycap(
+                    dc,
+                    brush,
+                    formats,
+                    D2D_RECT_F {
+                        left: kx,
+                        top: ky,
+                        right: kx + kw,
+                        bottom: ky + kh,
+                    },
+                    part,
+                    tokens,
+                );
+                kx += kw;
+            }
+
+            if let Some(alt) = alternate.as_deref() {
+                let mut abuf = StackBuf::<96>::new();
+                let _ = write!(abuf, "Alternate: {alt}");
+                formats.draw_text_ellipsis(
+                    dc,
+                    brush,
+                    &formats.subtitle,
+                    abuf.as_str(),
+                    D2D_RECT_F {
+                        left: inner.left,
+                        top: ky + kh + 16.0,
+                        right: inner.right,
+                        bottom: ky + kh + 36.0,
+                    },
+                    with_alpha(tokens.text_secondary, alpha),
+                );
+            } else {
+                formats.draw_text_ellipsis(
+                    dc,
+                    brush,
+                    &formats.subtitle,
+                    description,
+                    D2D_RECT_F {
+                        left: inner.left,
+                        top: ky + kh + 16.0,
+                        right: inner.right,
+                        bottom: ky + kh + 36.0,
+                    },
+                    with_alpha(tokens.text_secondary, alpha),
+                );
+            }
+
+            // Signature subtle accent bar at bottom of the shortcut card (matching guz-hero.png).
+            let bar_y = (inner.bottom - 14.0).max(ky + kh + 48.0);
+            let bar_h = 5.0;
+            let track_rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: inner.left,
+                    top: bar_y,
+                    right: inner.right,
+                    bottom: bar_y + bar_h,
+                },
+                radiusX: 2.5,
+                radiusY: 2.5,
+            };
+            let fill_rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: inner.left,
+                    top: bar_y,
+                    right: inner.left + (inner.right - inner.left) * 0.52,
+                    bottom: bar_y + bar_h,
+                },
+                radiusX: 2.5,
+                radiusY: 2.5,
+            };
+            let track_c = to_d2d_color(if tokens.is_dark {
+                Color::rgba(255, 255, 255, 0.12)
+            } else {
+                Color::rgba(15, 23, 42, 0.10)
+            });
+            let fill_c = to_d2d_color(with_alpha(tokens.accent, alpha));
+            unsafe {
+                brush.SetColor(&track_c);
+                rt.FillRoundedRectangle(&track_rr, brush);
+                brush.SetColor(&fill_c);
+                rt.FillRoundedRectangle(&fill_rr, brush);
+            }
+        }
+        Some(InlineControl::ClipboardPreview {
+            kind_label,
+            captured_label,
+            snippet_lines,
+        }) => {
+            let rt: &ID2D1RenderTarget = dc;
+            formats.draw_text(
+                dc,
+                brush,
+                &formats.section,
+                "CLIPBOARD PREVIEW",
+                D2D_RECT_F {
+                    left: inner.left,
+                    top: inner.top,
+                    right: inner.right,
+                    bottom: inner.top + 18.0,
+                },
+                with_alpha(tokens.text_muted, alpha),
+            );
+
+            let code_rect = D2D_RECT_F {
+                left: inner.left,
+                top: inner.top + 26.0,
+                right: inner.right,
+                bottom: (inner.bottom - 86.0).max(inner.top + 104.0),
+            };
+            let code_rr = D2D1_ROUNDED_RECT {
+                rect: code_rect,
+                radiusX: 8.0,
+                radiusY: 8.0,
+            };
+            let code_bg = to_d2d_color(if tokens.is_dark {
+                Color::rgba(12, 16, 23, 0.78)
+            } else {
+                Color::rgba(241, 245, 249, 0.90)
+            });
+            let code_bd = to_d2d_color(tokens.divider);
+            unsafe {
+                brush.SetColor(&code_bg);
+                rt.FillRoundedRectangle(&code_rr, brush);
+                brush.SetColor(&code_bd);
+                rt.DrawRoundedRectangle(&code_rr, brush, 0.8, None);
+            }
+
+            let mut ly = code_rect.top + 10.0;
+            for line in snippet_lines {
+                if ly + 17.0 > code_rect.bottom - 6.0 {
+                    break;
+                }
+                formats.draw_text_ellipsis(
+                    dc,
+                    brush,
+                    &formats.mono_code,
+                    line,
+                    D2D_RECT_F {
+                        left: code_rect.left + 12.0,
+                        top: ly,
+                        right: code_rect.right - 12.0,
+                        bottom: ly + 17.0,
+                    },
+                    with_alpha(tokens.text_primary, alpha),
+                );
+                ly += 17.5;
+            }
+
+            let mut my = code_rect.bottom + 14.0;
+            for (k, v) in [("Kind", kind_label.as_str()), ("Captured", captured_label.as_str())] {
+                formats.draw_text(
+                    dc,
+                    brush,
+                    &formats.subtitle,
+                    k,
+                    D2D_RECT_F {
+                        left: inner.left,
+                        top: my,
+                        right: inner.left + 76.0,
+                        bottom: my + 20.0,
+                    },
+                    with_alpha(tokens.text_muted, alpha),
+                );
+                formats.draw_text_right(
+                    dc,
+                    brush,
+                    &formats.subtitle,
+                    v,
+                    D2D_RECT_F {
+                        left: inner.left + 78.0,
+                        top: my,
+                        right: inner.right,
+                        bottom: my + 20.0,
+                    },
+                    with_alpha(tokens.text_primary, alpha),
+                );
+                my += 22.0;
+            }
+
+            // Privacy row with green shield icon matching guz_clipboard_showcase.
+            formats.draw_text(
+                dc,
+                brush,
+                &formats.subtitle,
+                "Privacy",
+                D2D_RECT_F {
+                    left: inner.left,
+                    top: my,
+                    right: inner.left + 58.0,
+                    bottom: my + 20.0,
+                },
+                with_alpha(tokens.text_muted, alpha),
+            );
+            let priv_text = "Password managers skipped";
+            let priv_w = formats.measure_text_width(priv_text, &formats.subtitle);
+            let shield_r = D2D_RECT_F {
+                left: (inner.right - priv_w - 20.0).max(inner.left + 60.0),
+                top: my + 2.0,
+                right: (inner.right - priv_w - 4.0).max(inner.left + 76.0),
+                bottom: my + 18.0,
+            };
+            draw_builtin_icon_styled(
+                dc,
+                brush,
+                stroke,
+                crate::core::BuiltinIcon::Shield,
+                shield_r,
+                tokens,
+                false,
+                Some(with_alpha(tokens.success, alpha)),
+            );
+            formats.draw_text_right(
+                dc,
+                brush,
+                &formats.subtitle,
+                priv_text,
+                D2D_RECT_F {
+                    left: shield_r.right + 2.0,
+                    top: my,
+                    right: inner.right,
+                    bottom: my + 20.0,
+                },
+                with_alpha(tokens.text_primary, alpha),
+            );
+        }
         None => {
             // Default App / Item preview card.
             let icon_size = 52.0;
@@ -1320,7 +1654,7 @@ fn draw_empty_preview(
     );
 }
 
-/// Renders the `Tab` Action Drawer inside the right-hand elevated card.
+/// Renders the `Tab` Action Drawer inside the right-hand elevated card (matching guz-light-actions.png).
 #[allow(clippy::too_many_arguments)]
 fn draw_action_drawer(
     dc: &ID2D1DeviceContext,
@@ -1336,27 +1670,25 @@ fn draw_action_drawer(
 ) {
     let rt: &ID2D1RenderTarget = dc;
     draw_elevated_card(dc, brush, rect, 12.0, tokens);
-    let inner = inset_rect(rect, 12.0, 12.0);
+    let inner = inset_rect(rect, 14.0, 14.0);
 
-    let mut hdr = StackBuf::<96>::new();
-    let _ = write!(hdr, "ACTIONS FOR {}", item.title);
-    formats.draw_text_ellipsis(
+    formats.draw_text(
         dc,
         brush,
         &formats.section,
-        hdr.as_str(),
+        "ACTIONS",
         D2D_RECT_F {
-            left: inner.left + 4.0,
+            left: inner.left + 2.0,
             top: inner.top,
-            right: inner.right - 4.0,
-            bottom: inner.top + 20.0,
+            right: inner.right - 2.0,
+            bottom: inner.top + 18.0,
         },
         tokens.text_muted,
     );
-    draw_divider(rt, brush, inner.left, inner.right, inner.top + 26.0, tokens.divider);
 
-    let row_h = 38.0;
-    let mut y = inner.top + 34.0;
+    let row_h = 40.0;
+    let row_gap = 8.0;
+    let mut y = inner.top + 28.0;
     for (idx, act) in item.actions.iter().enumerate() {
         if y + row_h > inner.bottom {
             break;
@@ -1371,70 +1703,112 @@ fn draw_action_drawer(
 
         let is_sel = idx == selected_action;
         let is_danger = act.kind == ActionKind::Remove;
-        let active_hold = hold_progress.and_then(|(hi, p)| if hi == idx { Some(p.clamp(0.0, 1.0)) } else { None });
-        if is_sel || active_hold.is_some() {
-            let rr = D2D1_ROUNDED_RECT {
-                rect: r,
-                radiusX: 8.0,
-                radiusY: 8.0,
-            };
-            let bg = to_d2d_color(if is_danger {
-                with_alpha(tokens.danger, 0.12)
+        let is_warn = matches!(act.kind, ActionKind::KillProcess | ActionKind::RestartProcess);
+        let active_hold = hold_progress.and_then(|(hi, p)| {
+            if hi == idx {
+                Some(p.clamp(0.0, 1.0))
             } else {
-                tokens.selection_fill
-            });
-            let bd = to_d2d_color(if is_danger {
-                with_alpha(tokens.danger, if active_hold.is_some() { 0.78 } else { 0.36 })
-            } else {
-                with_alpha(tokens.accent, 0.28)
-            });
-            unsafe {
-                brush.SetColor(&bg);
-                rt.FillRoundedRectangle(&rr, brush);
-                if let Some(prog) = active_hold {
-                    let fill_w = ((r.right - r.left) * prog).max(8.0);
-                    let prog_rr = D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F {
-                            left: r.left,
-                            top: r.top,
-                            right: (r.left + fill_w).min(r.right),
-                            bottom: r.bottom,
-                        },
-                        radiusX: 8.0,
-                        radiusY: 8.0,
-                    };
-                    let fill_c = to_d2d_color(with_alpha(tokens.danger, 0.36));
-                    brush.SetColor(&fill_c);
-                    rt.FillRoundedRectangle(&prog_rr, brush);
-                }
-                brush.SetColor(&bd);
-                rt.DrawRoundedRectangle(&rr, brush, if active_hold.is_some() { 1.1 } else { 0.75 }, None);
+                None
             }
+        });
+
+        let rr = D2D1_ROUNDED_RECT {
+            rect: r,
+            radiusX: 8.5,
+            radiusY: 8.5,
+        };
+        let card_bg = if is_danger {
+            with_alpha(tokens.danger, if is_sel { 0.11 } else { 0.06 })
+        } else if is_sel {
+            tokens.selection_fill
+        } else if tokens.is_dark {
+            Color::rgba(255, 255, 255, 0.04)
+        } else {
+            Color::rgba(255, 255, 255, 0.72)
+        };
+        let card_bd = if is_danger {
+            with_alpha(
+                tokens.danger,
+                if active_hold.is_some() {
+                    0.82
+                } else if is_sel {
+                    0.64
+                } else {
+                    0.34
+                },
+            )
+        } else if is_sel {
+            with_alpha(tokens.accent, 0.55)
+        } else {
+            tokens.keycap_border
+        };
+
+        let bg_d2d = to_d2d_color(card_bg);
+        let bd_d2d = to_d2d_color(card_bd);
+        unsafe {
+            brush.SetColor(&bg_d2d);
+            rt.FillRoundedRectangle(&rr, brush);
+            if let Some(prog) = active_hold {
+                let fill_w = ((r.right - r.left) * prog).max(8.0);
+                let prog_rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: r.left,
+                        top: r.top,
+                        right: (r.left + fill_w).min(r.right),
+                        bottom: r.bottom,
+                    },
+                    radiusX: 8.5,
+                    radiusY: 8.5,
+                };
+                let fill_c = to_d2d_color(with_alpha(tokens.danger, 0.24));
+                brush.SetColor(&fill_c);
+                rt.FillRoundedRectangle(&prog_rr, brush);
+            }
+            brush.SetColor(&bd_d2d);
+            rt.DrawRoundedRectangle(
+                &rr,
+                brush,
+                if is_sel || active_hold.is_some() { 1.15 } else { 0.85 },
+                None,
+            );
         }
 
         let icon_r = D2D_RECT_F {
-            left: r.left + 8.0,
-            top: y + 8.0,
+            left: r.left + 10.0,
+            top: y + 10.0,
             right: r.left + 30.0,
             bottom: y + 30.0,
         };
-        draw_builtin_icon(dc, brush, stroke, act.icon, icon_r, tokens);
+        draw_builtin_icon_styled(
+            dc,
+            brush,
+            stroke,
+            act.icon,
+            icon_r,
+            tokens,
+            false,
+            if is_danger {
+                Some(tokens.danger)
+            } else if is_warn {
+                Some(tokens.warning)
+            } else {
+                None
+            },
+        );
 
-        let mut right = r.right - 8.0;
+        let mut right = r.right - 10.0;
         if !act.shortcut.is_empty() {
-            let kw = (formats.measure_text_width(act.shortcut, &formats.keycap) + 12.0).max(24.0);
+            let kw = (formats.measure_text_width(act.shortcut, &formats.keycap) + 14.0).max(24.0);
             let k_rect = D2D_RECT_F {
                 left: right - kw,
-                top: y + 9.0,
+                top: y + 9.5,
                 right: right,
-                bottom: y + 29.0,
+                bottom: y + 30.5,
             };
             draw_keycap(dc, brush, formats, k_rect, act.shortcut, tokens);
             right = k_rect.left - 8.0;
         }
 
-        let is_danger = act.kind == ActionKind::Remove;
-        let is_warn = matches!(act.kind, ActionKind::KillProcess | ActionKind::RestartProcess);
         let mut hold_badge_buf = StackBuf::<16>::new();
         let display_badge = if let Some((_, p)) = hold_progress.filter(|(hi, _)| *hi == idx) {
             let _ = write!(hold_badge_buf, "{}%", (p.clamp(0.0, 1.0) * 100.0).round() as u32);
@@ -1444,12 +1818,12 @@ fn draw_action_drawer(
         };
 
         if let Some(badge) = display_badge {
-            let bw = (formats.measure_text_width(badge, &formats.badge) + 12.0).clamp(36.0, 96.0);
+            let bw = (formats.measure_text_width(badge, &formats.badge) + 14.0).clamp(38.0, 96.0);
             let b_rect = D2D_RECT_F {
                 left: right - bw,
-                top: y + 9.0,
+                top: y + 9.5,
                 right: right,
-                bottom: y + 29.0,
+                bottom: y + 30.5,
             };
             draw_pill(
                 dc,
@@ -1458,14 +1832,14 @@ fn draw_action_drawer(
                 b_rect,
                 badge,
                 if is_danger {
-                    with_alpha(tokens.danger, 0.18)
+                    with_alpha(tokens.danger, 0.16)
                 } else if is_warn {
-                    with_alpha(tokens.warning, 0.20)
+                    with_alpha(tokens.warning, 0.18)
                 } else {
                     tokens.keycap_fill
                 },
                 if is_danger {
-                    with_alpha(tokens.danger, 0.44)
+                    with_alpha(tokens.danger, 0.42)
                 } else if is_warn {
                     with_alpha(tokens.warning, 0.40)
                 } else {
@@ -1496,23 +1870,24 @@ fn draw_action_drawer(
             },
             if is_danger {
                 tokens.danger
-            } else if matches!(act.kind, ActionKind::KillProcess) {
+            } else if is_warn {
                 tokens.warning
             } else {
                 tokens.text_primary
             },
         );
 
-        y += row_h + 2.0;
+        y += row_h + row_gap;
     }
 }
 
-/// Renders the dedicated dual-column Monitor Control dashboard (`UiMode::MonitorControl`).
+/// Renders the full-width Monitor & Display Control dashboard (`UiMode::MonitorControl`),
+/// matching `docs/assets/guz-monitor.png` 1:1.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_monitor_control(
     dc: &ID2D1DeviceContext,
     brush: &ID2D1SolidColorBrush,
-    stroke: &ID2D1StrokeStyle,
+    _stroke: &ID2D1StrokeStyle,
     formats: &TextFormats,
     tokens: &ThemeTokens,
     state: &UiState,
@@ -1520,55 +1895,29 @@ pub fn draw_monitor_control(
     card_h_dp: f32,
     hit: &mut HitLayout,
 ) {
+    let rt: &ID2D1RenderTarget = dc;
     let mon = &state.monitor_status;
-    let top = SEARCH_BAR_H + 12.0;
-    let bottom = (card_h_dp - FOOTER_H - 10.0).max(top + 120.0);
+    let left = OUTER_PAD + 4.0;
+    let right = width_dp - OUTER_PAD - 4.0;
+    let top = SEARCH_BAR_H + PILL_STRIP_H + 10.0;
+    let bottom = (card_h_dp - FOOTER_H - 12.0).max(top + 260.0);
 
-    // Header row: monitor icon + model + live DDC/CI status badge.
-    let hdr_rect = D2D_RECT_F {
-        left: OUTER_PAD,
-        top,
-        right: width_dp - OUTER_PAD,
-        bottom: top + 34.0,
-    };
-    draw_builtin_icon(
+    // Header row: `▸ DISPLAY` + monitor model on left; compact KVM Host pills + DDC/CI badge on right.
+    let f_kvm = state.monitor_focus == Some(5);
+    let mut hdr_buf = StackBuf::<96>::new();
+    let _ = write!(hdr_buf, "▸ DISPLAY · {}", mon.model_name);
+    formats.draw_text_ellipsis(
         dc,
         brush,
-        stroke,
-        crate::core::BuiltinIcon::Monitor,
+        &formats.section,
+        hdr_buf.as_str(),
         D2D_RECT_F {
-            left: hdr_rect.left + 2.0,
-            top: top + 2.0,
-            right: hdr_rect.left + 32.0,
-            bottom: top + 32.0,
-        },
-        tokens,
-    );
-    formats.draw_text(
-        dc,
-        brush,
-        &formats.title,
-        &mon.model_name,
-        D2D_RECT_F {
-            left: hdr_rect.left + 42.0,
-            top: top,
-            right: hdr_rect.right - 220.0,
+            left,
+            top,
+            right: right - 230.0,
             bottom: top + 20.0,
         },
-        tokens.text_primary,
-    );
-    formats.draw_text(
-        dc,
-        brush,
-        &formats.subtitle,
-        &mon.status_text,
-        D2D_RECT_F {
-            left: hdr_rect.left + 42.0,
-            top: top + 18.0,
-            right: hdr_rect.right - 220.0,
-            bottom: top + 34.0,
-        },
-        tokens.text_secondary,
+        tokens.text_muted,
     );
 
     let status_lbl = if mon.connected {
@@ -1581,164 +1930,172 @@ pub fn draw_monitor_control(
     } else {
         tokens.warning
     };
+    let st_w = (formats.measure_text_width(status_lbl, &formats.badge) + 16.0).max(74.0);
+    let st_rect = D2D_RECT_F {
+        left: right - st_w,
+        top: top - 1.0,
+        right,
+        bottom: top + 21.0,
+    };
     draw_pill(
         dc,
         brush,
         formats,
-        D2D_RECT_F {
-            left: hdr_rect.right - 96.0,
-            top: top + 6.0,
-            right: hdr_rect.right,
-            bottom: top + 28.0,
-        },
+        st_rect,
         status_lbl,
         with_alpha(status_c, 0.16),
         with_alpha(status_c, 0.36),
         status_c,
-        11.0,
+        10.0,
     );
 
-    let body_top = top + 46.0;
-    let body_bottom = bottom - 22.0;
-    let col_gap = 12.0;
-    let col_w = (width_dp - OUTER_PAD * 2.0 - col_gap) * 0.5;
-    let left_card = D2D_RECT_F {
-        left: OUTER_PAD,
-        top: body_top,
-        right: OUTER_PAD + col_w,
-        bottom: body_bottom,
-    };
-    let right_card = D2D_RECT_F {
-        left: left_card.right + col_gap,
-        top: body_top,
-        right: width_dp - OUTER_PAD,
-        bottom: body_bottom,
-    };
+    // Compact KVM Host 1 / Host 2 switcher tucked beside status pill.
+    let kvm_w = 54.0;
+    let mut kvm_r = st_rect.left - 8.0;
+    for (idx, lbl) in [(1usize, "KVM 2"), (0usize, "KVM 1")] {
+        let kr = D2D_RECT_F {
+            left: kvm_r - kvm_w,
+            top: top - 1.0,
+            right: kvm_r,
+            bottom: top + 21.0,
+        };
+        hit.monitor_kvm[idx] = kr;
+        let active = mon.active_kvm == idx;
+        let focused = f_kvm && state.monitor_cursor_kvm == idx;
+        draw_pill(
+            dc,
+            brush,
+            formats,
+            kr,
+            lbl,
+            if active {
+                tokens.accent
+            } else {
+                tokens.keycap_fill
+            },
+            if focused {
+                tokens.accent
+            } else if active {
+                with_alpha(tokens.on_accent(), 0.25)
+            } else {
+                tokens.keycap_border
+            },
+            if active {
+                tokens.on_accent()
+            } else if focused {
+                tokens.accent
+            } else {
+                tokens.text_secondary
+            },
+            10.0,
+        );
+        kvm_r = kr.left - 5.0;
+    }
 
-    // Left column: Brightness, Contrast, Volume tactile sliders.
-    draw_elevated_card(dc, brush, left_card, 12.0, tokens);
-    let li = inset_rect(left_card, 16.0, 14.0);
-    formats.draw_text(
-        dc,
-        brush,
-        &formats.section,
-        "DISPLAY LEVELS",
-        D2D_RECT_F {
-            left: li.left,
-            top: li.top,
-            right: li.right,
-            bottom: li.top + 18.0,
-        },
-        tokens.text_muted,
-    );
-
-    let rt: &ID2D1RenderTarget = dc;
+    // 3 full-width horizontal slider rows (Brightness, Contrast, Volume).
     let sliders = [
         ("Brightness", mon.brightness, 0, 100),
         ("Contrast", mon.contrast, 0, 100),
-        ("Audio Volume", mon.volume, 0, 100),
+        ("Volume", mon.volume, 0, 100),
     ];
-    let step_y = ((li.bottom - li.top - 26.0) / 3.0).max(66.0);
-    let mut sy = li.top + 28.0;
+    let row_h = 38.0;
+    let row_gap = 6.0;
+    let mut sy = top + 28.0;
     for (i, (label, val, min, max)) in sliders.into_iter().enumerate() {
         let is_focused = state.monitor_focus == Some(i);
+        let row_rect = D2D_RECT_F {
+            left,
+            top: sy,
+            right,
+            bottom: sy + row_h,
+        };
         if is_focused {
-            let focus_box = D2D_RECT_F {
-                left: li.left - 8.0,
-                top: sy - 7.0,
-                right: li.right + 8.0,
-                bottom: sy + 52.0,
-            };
             let frr = D2D1_ROUNDED_RECT {
-                rect: focus_box,
+                rect: row_rect,
                 radiusX: 9.0,
                 radiusY: 9.0,
             };
             let bg = to_d2d_color(tokens.selection_fill);
-            let bd = to_d2d_color(with_alpha(tokens.accent, 0.72));
-            let bar = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: focus_box.left + 1.0,
-                    top: focus_box.top + 10.0,
-                    right: focus_box.left + 4.0,
-                    bottom: focus_box.bottom - 10.0,
-                },
-                radiusX: 1.5,
-                radiusY: 1.5,
-            };
-            let bar_c = to_d2d_color(tokens.accent);
+            let bd = to_d2d_color(tokens.accent);
             unsafe {
                 brush.SetColor(&bg);
                 rt.FillRoundedRectangle(&frr, brush);
                 brush.SetColor(&bd);
-                rt.DrawRoundedRectangle(&frr, brush, 1.25, None);
-                brush.SetColor(&bar_c);
-                rt.FillRoundedRectangle(&bar, brush);
+                rt.DrawRoundedRectangle(&frr, brush, 1.5, None);
             }
+        } else {
+            draw_divider(
+                rt,
+                brush,
+                left + 4.0,
+                right - 4.0,
+                sy + row_h + row_gap * 0.5,
+                with_alpha(tokens.divider, 0.55),
+            );
         }
+
         formats.draw_text(
             dc,
             brush,
             &formats.title,
             label,
             D2D_RECT_F {
-                left: li.left,
+                left: left + 12.0,
                 top: sy,
-                right: li.right - 56.0,
-                bottom: sy + 20.0,
+                right: left + 114.0,
+                bottom: sy + row_h,
             },
-            if is_focused {
-                tokens.accent
-            } else {
-                tokens.text_primary
-            },
+            tokens.text_primary,
         );
+
+        let tr = D2D_RECT_F {
+            left: left + 122.0,
+            top: sy + 6.0,
+            right: right - 64.0,
+            bottom: sy + row_h - 6.0,
+        };
+        let norm = (val - min) as f32 / (max - min).max(1) as f32;
+        draw_slider_track(dc, brush, tr, norm, tokens);
+        hit.monitor_sliders[i] = (tr, min, max);
+
         let mut vb = StackBuf::<16>::new();
         let _ = write!(vb, "{val}%");
         formats.draw_text_tabular(
             dc,
             brush,
-            &formats.badge,
+            &formats.title,
             vb.as_str(),
             D2D_RECT_F {
-                left: li.right - 54.0,
+                left: right - 58.0,
                 top: sy,
-                right: li.right,
-                bottom: sy + 20.0,
+                right: right - 12.0,
+                bottom: sy + row_h,
             },
-            tokens.accent,
+            tokens.text_primary,
             DWRITE_TEXT_ALIGNMENT_TRAILING,
         );
-        let tr = D2D_RECT_F {
-            left: li.left,
-            top: sy + 24.0,
-            right: li.right,
-            bottom: sy + 46.0,
-        };
-        let norm = (val - min) as f32 / (max - min).max(1) as f32;
-        draw_slider_track(dc, brush, tr, norm, tokens);
-        hit.monitor_sliders[i] = (tr, min, max);
-        sy += step_y;
+
+        sy += row_h + row_gap;
     }
 
-    // Right column: Input Source, Color Preset, KVM Host, Window Snap 2x2 grid.
-    draw_elevated_card(dc, brush, right_card, 12.0, tokens);
-    let ri = inset_rect(right_card, 14.0, 12.0);
+    // 2-column segmented controls row: INPUT (left) and COLOR PRESET (right).
+    let seg_label_y = sy + 8.0;
+    let col_gap = 18.0;
+    let half_w = ((right - left) - col_gap) * 0.5;
     let f_input = state.monitor_focus == Some(3);
     let f_preset = state.monitor_focus == Some(4);
-    let f_kvm = state.monitor_focus == Some(5);
     let f_layout = state.monitor_focus == Some(6);
 
     formats.draw_text(
         dc,
         brush,
         &formats.section,
-        if f_input { "▸ INPUT SOURCE" } else { "INPUT SOURCE" },
+        if f_input { "▸ INPUT" } else { "INPUT" },
         D2D_RECT_F {
-            left: ri.left,
-            top: ri.top,
-            right: ri.right,
-            bottom: ri.top + 15.0,
+            left,
+            top: seg_label_y,
+            right: left + half_w,
+            bottom: seg_label_y + 16.0,
         },
         if f_input { tokens.accent } else { tokens.text_muted },
     );
@@ -1752,24 +2109,25 @@ pub fn draw_monitor_control(
         mon.pending_input,
         f_input.then_some(state.monitor_cursor_input),
         D2D_RECT_F {
-            left: ri.left,
-            top: ri.top + 18.0,
-            right: ri.right,
-            bottom: ri.top + 44.0,
+            left,
+            top: seg_label_y + 20.0,
+            right: left + half_w,
+            bottom: seg_label_y + 52.0,
         },
         &mut hit.monitor_inputs,
     );
 
+    let preset_l = left + half_w + col_gap;
     formats.draw_text(
         dc,
         brush,
         &formats.section,
         if f_preset { "▸ COLOR PRESET" } else { "COLOR PRESET" },
         D2D_RECT_F {
-            left: ri.left,
-            top: ri.top + 52.0,
-            right: ri.right,
-            bottom: ri.top + 67.0,
+            left: preset_l,
+            top: seg_label_y,
+            right,
+            bottom: seg_label_y + 16.0,
         },
         if f_preset { tokens.accent } else { tokens.text_muted },
     );
@@ -1783,101 +2141,34 @@ pub fn draw_monitor_control(
         mon.pending_preset,
         f_preset.then_some(state.monitor_cursor_preset),
         D2D_RECT_F {
-            left: ri.left,
-            top: ri.top + 70.0,
-            right: ri.right,
-            bottom: ri.top + 96.0,
+            left: preset_l,
+            top: seg_label_y + 20.0,
+            right,
+            bottom: seg_label_y + 52.0,
         },
         &mut hit.monitor_presets,
     );
 
-    // KVM host row.
-    let kvm_y = ri.top + 106.0;
+    // Full-width 1x4 EASY ARRANGE wireframe card row.
+    let arrange_label_y = seg_label_y + 66.0;
     formats.draw_text(
         dc,
         brush,
         &formats.section,
-        if f_kvm { "▸ KVM HOST" } else { "KVM HOST" },
+        if f_layout { "▸ EASY ARRANGE" } else { "EASY ARRANGE" },
         D2D_RECT_F {
-            left: ri.left,
-            top: kvm_y,
-            right: ri.left + 92.0,
-            bottom: kvm_y + 24.0,
-        },
-        if f_kvm { tokens.accent } else { tokens.text_muted },
-    );
-    let kvm_w = 78.0;
-    let kvm_right = ri.right;
-    for (idx, lbl) in [(0usize, "Host 1"), (1usize, "Host 2")] {
-        let kx = kvm_right - kvm_w * ((2 - idx) as f32) - (if idx == 0 { 6.0 } else { 0.0 });
-        let kr = D2D_RECT_F {
-            left: kx,
-            top: kvm_y,
-            right: kx + kvm_w,
-            bottom: kvm_y + 24.0,
-        };
-        hit.monitor_kvm[idx] = kr;
-        let active = mon.active_kvm == idx;
-        let focused = f_kvm && state.monitor_cursor_kvm == idx;
-        draw_pill(
-            dc,
-            brush,
-            formats,
-            kr,
-            lbl,
-            if active {
-                tokens.accent_soft
-            } else {
-                tokens.keycap_fill
-            },
-            if focused {
-                tokens.accent
-            } else if active {
-                with_alpha(tokens.accent, 0.40)
-            } else {
-                tokens.keycap_border
-            },
-            if active || focused {
-                tokens.accent
-            } else {
-                tokens.text_secondary
-            },
-            8.0,
-        );
-        if focused {
-            let rr = D2D1_ROUNDED_RECT {
-                rect: kr,
-                radiusX: 8.0,
-                radiusY: 8.0,
-            };
-            let fc = to_d2d_color(tokens.accent);
-            unsafe {
-                brush.SetColor(&fc);
-                rt.DrawRoundedRectangle(&rr, brush, 1.4, None);
-            }
-        }
-    }
-
-    // Window Snap 2x2 wireframe cards.
-    let snap_label_y = kvm_y + 32.0;
-    formats.draw_text(
-        dc,
-        brush,
-        &formats.section,
-        if f_layout { "▸ WINDOW SNAP" } else { "WINDOW SNAP" },
-        D2D_RECT_F {
-            left: ri.left,
-            top: snap_label_y,
-            right: ri.right,
-            bottom: snap_label_y + 15.0,
+            left,
+            top: arrange_label_y,
+            right,
+            bottom: arrange_label_y + 16.0,
         },
         if f_layout { tokens.accent } else { tokens.text_muted },
     );
     let snap_rect = D2D_RECT_F {
-        left: ri.left,
-        top: snap_label_y + 18.0,
-        right: ri.right,
-        bottom: ri.bottom,
+        left,
+        top: arrange_label_y + 20.0,
+        right,
+        bottom: (bottom - 2.0).max(arrange_label_y + 92.0),
     };
     draw_layout_grid(
         dc,
@@ -1890,24 +2181,10 @@ pub fn draw_monitor_control(
         f_layout.then_some(state.monitor_cursor_layout),
         &mut hit.monitor_layouts,
     );
-
-    // Subtle footprint footer line above keycap bar.
-    formats.draw_text(
-        dc,
-        brush,
-        &formats.mono_hud,
-        "DDC/CI · Win32 DXVA2 · 0.0% idle CPU",
-        D2D_RECT_F {
-            left: OUTER_PAD + 4.0,
-            top: body_bottom + 4.0,
-            right: width_dp - OUTER_PAD,
-            bottom: bottom,
-        },
-        tokens.text_muted,
-    );
 }
 
-/// Renders the clean Settings & Plugins view (`UiMode::Settings`).
+/// Renders the clean Settings & Hotkey Guard view (`UiMode::Settings`),
+/// matching `guz_settings_hotkey_guard_hud` 1:1.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_settings(
     dc: &ID2D1DeviceContext,
@@ -1915,81 +2192,52 @@ pub fn draw_settings(
     formats: &TextFormats,
     tokens: &ThemeTokens,
     state: &UiState,
-    perf: &PerfSnapshot,
+    _perf: &PerfSnapshot,
     width_dp: f32,
     card_h_dp: f32,
     hit: &mut HitLayout,
 ) {
     let rt: &ID2D1RenderTarget = dc;
-    let top = SEARCH_BAR_H + 12.0;
-    let bottom = (card_h_dp - FOOTER_H - 12.0).max(top + 80.0);
+    let list_rect = D2D_RECT_F {
+        left: OUTER_PAD + 2.0,
+        top: SEARCH_BAR_H + 14.0,
+        right: width_dp - OUTER_PAD - 2.0,
+        bottom: (card_h_dp - FOOTER_H - 14.0).max(SEARCH_BAR_H + 120.0),
+    };
+    draw_elevated_card(dc, brush, list_rect, 12.0, tokens);
 
-    // Header badge strip: Hotkey, Backdrop, Theme, live RAM / CPU.
-    let mut x = OUTER_PAD;
-    let backdrop = if state.use_acrylic { "Acrylic" } else { "Mica" };
-    let theme = if state.is_dark { "Dark" } else { "Light" };
-    for label in [state.hotkey_label.as_str(), backdrop, theme] {
-        let pw = (formats.measure_text_width(label, &formats.badge) + 18.0).max(52.0);
-        draw_pill(
-            dc,
-            brush,
-            formats,
-            D2D_RECT_F {
-                left: x,
-                top,
-                right: x + pw,
-                bottom: top + 24.0,
-            },
-            label,
-            tokens.keycap_fill,
-            tokens.keycap_border,
-            tokens.text_primary,
-            7.0,
-        );
-        x += pw + 8.0;
-    }
-
-    let mut stat = StackBuf::<48>::new();
-    let _ = write!(stat, "{:.1} MB · {:.1}% CPU", perf.working_set_mb, perf.cpu_percent);
-    let sw = (formats.measure_text_width(stat.as_str(), &formats.mono_hud) + 18.0).max(118.0);
-    draw_pill(
-        dc,
-        brush,
-        formats,
-        D2D_RECT_F {
-            left: (width_dp - OUTER_PAD - sw).max(x + 8.0),
-            top,
-            right: width_dp - OUTER_PAD,
-            bottom: top + 24.0,
-        },
-        stat.as_str(),
-        tokens.accent_soft,
-        with_alpha(tokens.accent, 0.30),
-        tokens.accent,
-        7.0,
-    );
-
+    // Card header: uppercase title on left; compact metadata subtitle underneath.
     formats.draw_text(
         dc,
         brush,
         &formats.section,
         "PLUGINS & HOTKEY GUARD",
         D2D_RECT_F {
-            left: OUTER_PAD + 2.0,
-            top: top + 36.0,
-            right: width_dp - OUTER_PAD,
-            bottom: top + 54.0,
+            left: list_rect.left + 18.0,
+            top: list_rect.top + 16.0,
+            right: list_rect.right - 220.0,
+            bottom: list_rect.top + 34.0,
         },
         tokens.text_muted,
     );
 
-    let list_rect = D2D_RECT_F {
-        left: OUTER_PAD,
-        top: top + 58.0,
-        right: width_dp - OUTER_PAD,
-        bottom,
-    };
-    draw_elevated_card(dc, brush, list_rect, 12.0, tokens);
+    let mut meta_buf = StackBuf::<64>::new();
+    let backdrop = if state.use_acrylic { "Acrylic" } else { "Mica" };
+    let theme = if state.is_dark { "Dark" } else { "Light" };
+    let _ = write!(meta_buf, "{} · {} · {}", state.hotkey_label, backdrop, theme);
+    formats.draw_text(
+        dc,
+        brush,
+        &formats.subtitle,
+        meta_buf.as_str(),
+        D2D_RECT_F {
+            left: list_rect.left + 18.0,
+            top: list_rect.top + 36.0,
+            right: list_rect.right - 220.0,
+            bottom: list_rect.top + 54.0,
+        },
+        tokens.text_muted,
+    );
 
     if state.plugin_toggles.is_empty() {
         formats.draw_text_center(
@@ -2003,107 +2251,126 @@ pub fn draw_settings(
         return;
     }
 
-    let compact_rows = state.plugin_toggles.len() > 5;
-    let row_h = if compact_rows { 46.0 } else { 56.0 };
-    let title_top_off = if compact_rows { 5.0 } else { 8.0 };
-    let title_bot_off = if compact_rows { 23.0 } else { 28.0 };
-    let sub_top_off = if compact_rows { 23.0 } else { 28.0 };
-    let sub_bot_off = if compact_rows { 41.0 } else { 48.0 };
-    let lbl_top_off = (row_h - 20.0) * 0.5;
-    let mut y = list_rect.top + 6.0;
+    // Reserve clean headroom when Perf HUD is docked in top-right of the Settings card.
+    let rows_top = list_rect.top + if state.show_perf_hud { 100.0 } else { 62.0 };
+    let avail_h = (list_rect.bottom - rows_top - 6.0).max(40.0);
+    let count = state.plugin_toggles.len();
+    let row_h = (avail_h / (count as f32)).clamp(38.0, 56.0);
+    let show_sub = row_h >= 42.0;
+
+    let mut y = rows_top;
     for (idx, plugin) in state.plugin_toggles.iter().enumerate() {
         if y + row_h > list_rect.bottom {
             break;
         }
         let r = D2D_RECT_F {
-            left: list_rect.left + 14.0,
+            left: list_rect.left + 18.0,
             top: y,
-            right: list_rect.right - 14.0,
+            right: list_rect.right - 18.0,
             bottom: y + row_h,
         };
         let is_sel = idx == state.selected_index;
         if is_sel {
+            let hi_rect = D2D_RECT_F {
+                left: list_rect.left + 2.0,
+                top: y + 1.0,
+                right: list_rect.right - 2.0,
+                bottom: y + row_h - 1.0,
+            };
             let hi = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: list_rect.left + 6.0,
-                    top: y + 2.0,
-                    right: list_rect.right - 6.0,
-                    bottom: y + row_h - 2.0,
-                },
-                radiusX: 8.0,
-                radiusY: 8.0,
+                rect: hi_rect,
+                radiusX: 6.0,
+                radiusY: 6.0,
             };
             let bg = to_d2d_color(tokens.selection_fill);
+            let bar = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: list_rect.left + 2.0,
+                    top: y + 4.0,
+                    right: list_rect.left + 5.0,
+                    bottom: y + row_h - 4.0,
+                },
+                radiusX: 1.5,
+                radiusY: 1.5,
+            };
+            let acc_c = to_d2d_color(tokens.accent);
             unsafe {
                 brush.SetColor(&bg);
                 rt.FillRoundedRectangle(&hi, brush);
+                brush.SetColor(&acc_c);
+                rt.FillRoundedRectangle(&bar, brush);
             }
         }
 
-        formats.draw_text_ellipsis(
-            dc,
-            brush,
-            &formats.title,
-            plugin.name,
-            D2D_RECT_F {
-                left: r.left,
-                top: y + title_top_off,
-                right: r.right - 84.0,
-                bottom: y + title_bot_off,
-            },
-            tokens.text_primary,
-        );
-        formats.draw_text_ellipsis(
-            dc,
-            brush,
-            &formats.subtitle,
-            plugin.description,
-            D2D_RECT_F {
-                left: r.left,
-                top: y + sub_top_off,
-                right: r.right - 84.0,
-                bottom: y + sub_bot_off,
-            },
-            tokens.text_secondary,
-        );
+        if show_sub {
+            let title_y = y + (row_h - 34.0) * 0.5;
+            formats.draw_text_ellipsis(
+                dc,
+                brush,
+                &formats.title,
+                plugin.name,
+                D2D_RECT_F {
+                    left: r.left,
+                    top: title_y,
+                    right: r.right - 64.0,
+                    bottom: title_y + 18.0,
+                },
+                tokens.text_primary,
+            );
+            formats.draw_text_ellipsis(
+                dc,
+                brush,
+                &formats.subtitle,
+                plugin.description,
+                D2D_RECT_F {
+                    left: r.left,
+                    top: title_y + 18.0,
+                    right: r.right - 64.0,
+                    bottom: title_y + 34.0,
+                },
+                tokens.text_secondary,
+            );
+        } else {
+            formats.draw_text_ellipsis(
+                dc,
+                brush,
+                &formats.title,
+                plugin.name,
+                D2D_RECT_F {
+                    left: r.left,
+                    top: y,
+                    right: r.right - 64.0,
+                    bottom: y + row_h,
+                },
+                tokens.text_primary,
+            );
+        }
 
-        // Tactile ON/OFF pill toggle switch.
+        // Sleek Windows 11 pill toggle switch (no redundant ON/OFF text).
         let sw_rect = D2D_RECT_F {
-            left: r.right - 44.0,
+            left: r.right - 42.0,
             top: y + (row_h - 22.0) * 0.5,
             right: r.right,
             bottom: y + (row_h + 22.0) * 0.5,
         };
         let row_hit = D2D_RECT_F {
-            left: list_rect.left + 6.0,
-            top: y + 2.0,
-            right: list_rect.right - 6.0,
-            bottom: y + row_h - 2.0,
+            left: list_rect.left + 4.0,
+            top: y + 1.0,
+            right: list_rect.right - 4.0,
+            bottom: y + row_h - 1.0,
         };
         hit.plugin_toggles.push((idx, row_hit));
         draw_toggle_switch(rt, brush, sw_rect, plugin.enabled, tokens);
 
-        let state_lbl = if plugin.enabled { "ON" } else { "OFF" };
-        formats.draw_text_right(
-            dc,
-            brush,
-            &formats.keycap,
-            state_lbl,
-            D2D_RECT_F {
-                left: sw_rect.left - 34.0,
-                top: y + lbl_top_off,
-                right: sw_rect.left - 6.0,
-                bottom: y + lbl_top_off + 20.0,
-            },
-            if plugin.enabled {
-                tokens.accent
-            } else {
-                tokens.text_muted
-            },
-        );
-
-        if idx + 1 < state.plugin_toggles.len() && y + row_h + 4.0 < list_rect.bottom {
-            draw_divider(rt, brush, r.left, r.right, y + row_h, tokens.divider);
+        if idx + 1 < count && y + row_h + 2.0 < list_rect.bottom {
+            draw_divider(
+                rt,
+                brush,
+                r.left,
+                r.right,
+                y + row_h,
+                with_alpha(tokens.divider, 0.7),
+            );
         }
         y += row_h;
     }
@@ -2123,25 +2390,63 @@ pub fn draw_footer(
     let fy = card_h_dp - FOOTER_H;
     draw_divider(rt, brush, 0.0, width_dp, fy, tokens.divider);
 
+    let is_calc_selected = state
+        .results
+        .get(state.selected_index)
+        .map(|r| matches!(r.inline_control, Some(InlineControl::CalcHero { .. })))
+        .unwrap_or(false);
+
     let items: &[(&str, &str)] = match state.mode {
-        UiMode::ActionDrawer => &[("↵", "Run"), ("Tab", "Back"), ("Esc", "Close")],
-        UiMode::MonitorControl => &[("Tab/↑↓", "Focus"), ("←/→", "Adjust"), ("↵", "Apply"), ("Esc", "Back")],
-        UiMode::Settings => &[("Space", "Toggle"), ("Ctrl+,", "Settings"), ("Esc", "Clear")],
-        _ => &[("↵", "Open"), ("←/→", "Filter"), ("Tab", "Actions"), ("Esc", "Close")],
+        UiMode::ActionDrawer => &[
+            ("↑↓", "Navigate"),
+            ("Hold ↵", "Delete"),
+            ("Tab", "Close"),
+            ("Esc", "Clear"),
+        ],
+        UiMode::MonitorControl => &[
+            ("Tab", "Focus"),
+            ("←/→", "Adjust"),
+            ("↵", "Apply"),
+            ("Esc", "Clear"),
+        ],
+        UiMode::Settings => &[
+            ("↑↓", "Navigate"),
+            ("Space", "Toggle"),
+            ("Ctrl+Shift+P", "HUD"),
+            ("Esc", "Close"),
+        ],
+        UiMode::Clipboard => &[
+            ("↑↓", "Navigate"),
+            ("Tab", "Actions"),
+            ("↵", "Paste"),
+            ("Esc", "Clear"),
+        ],
+        _ if is_calc_selected => &[
+            ("↑↓", "Navigate"),
+            ("↵", "Copy"),
+            ("Shift+↵", "Copy Expr"),
+            ("Esc", "Clear"),
+        ],
+        _ => &[
+            ("↑↓", "Navigate"),
+            ("Tab", "Actions"),
+            ("↵", "Run"),
+            ("Esc", "Clear"),
+        ],
     };
 
-    let mut x = 14.0;
+    let mut x = 16.0;
     let cy = fy + FOOTER_H * 0.5;
     for &(key, label) in items {
-        let kw = (formats.measure_text_width(key, &formats.keycap) + 10.0).max(20.0);
+        let kw = (formats.measure_text_width(key, &formats.keycap) + 12.0).max(22.0);
         let k_rect = D2D_RECT_F {
             left: x,
-            top: cy - 9.5,
+            top: cy - 10.0,
             right: x + kw,
-            bottom: cy + 9.5,
+            bottom: cy + 10.0,
         };
         draw_keycap(dc, brush, formats, k_rect, key, tokens);
-        x = k_rect.right + 5.0;
+        x = k_rect.right + 6.0;
 
         let lw = formats.measure_text_width(label, &formats.subtitle) + 4.0;
         formats.draw_text(
@@ -2157,11 +2462,11 @@ pub fn draw_footer(
             },
             tokens.text_muted,
         );
-        x += lw + 12.0;
+        x += lw + 14.0;
     }
 
-    // Right side: transient toast pill or Ctrl+Shift+P HUD hint.
-    let right_end = width_dp - 14.0;
+    // Right side: transient toast pill when active.
+    let right_end = width_dp - 16.0;
     if let Some(toast) = state.toast.as_deref() {
         let tw = (formats.measure_text_width(toast, &formats.badge) + 18.0).clamp(64.0, 240.0);
         draw_pill(
@@ -2179,30 +2484,6 @@ pub fn draw_footer(
             with_alpha(tokens.success, 0.36),
             tokens.success,
             10.0,
-        );
-    } else {
-        let hud_lbl = "HUD";
-        let lw = formats.measure_text_width(hud_lbl, &formats.subtitle) + 2.0;
-        let kw = (formats.measure_text_width("Ctrl+Shift+P", &formats.keycap) + 10.0).max(68.0);
-        let k_rect = D2D_RECT_F {
-            left: right_end - lw - 6.0 - kw,
-            top: cy - 9.5,
-            right: right_end - lw - 6.0,
-            bottom: cy + 9.5,
-        };
-        draw_keycap(dc, brush, formats, k_rect, "Ctrl+Shift+P", tokens);
-        formats.draw_text(
-            dc,
-            brush,
-            &formats.subtitle,
-            hud_lbl,
-            D2D_RECT_F {
-                left: right_end - lw,
-                top: fy,
-                right: right_end,
-                bottom: card_h_dp,
-            },
-            tokens.text_muted,
         );
     }
 }
@@ -2287,7 +2568,7 @@ fn draw_slider_track(
     let rt: &ID2D1RenderTarget = dc;
     let t = norm_value.clamp(0.0, 1.0);
     let cy = (rect.top + rect.bottom) * 0.5;
-    let track_h = 6.0;
+    let track_h = 4.5;
     let track_l = rect.left + 8.0;
     let track_r = (rect.right - 8.0).max(track_l + 8.0);
     let fill_x = track_l + (track_r - track_l) * t;
@@ -2314,21 +2595,25 @@ fn draw_slider_track(
     };
 
     let bg_c = to_d2d_color(if tokens.is_dark {
-        Color::rgba(255, 255, 255, 0.14)
+        Color::rgba(255, 255, 255, 0.16)
     } else {
-        Color::rgba(15, 23, 42, 0.12)
+        Color::rgba(15, 23, 42, 0.14)
     });
     let acc_c = to_d2d_color(tokens.accent);
-    let thumb_fill = to_d2d_color(Color::rgba(255, 255, 255, 1.0));
-    let thumb_outer = D2D1_ELLIPSE {
+    let thumb_center = to_d2d_color(if tokens.is_dark {
+        Color::rgba(36, 44, 58, 1.0)
+    } else {
+        Color::rgba(255, 255, 255, 1.0)
+    });
+    let thumb_ring = to_d2d_color(if tokens.is_dark {
+        Color::rgba(216, 228, 245, 0.92)
+    } else {
+        tokens.accent
+    });
+    let thumb = D2D1_ELLIPSE {
         point: Vector2 { x: fill_x, y: cy },
-        radiusX: 8.0,
-        radiusY: 8.0,
-    };
-    let thumb_inner = D2D1_ELLIPSE {
-        point: Vector2 { x: fill_x, y: cy },
-        radiusX: 5.2,
-        radiusY: 5.2,
+        radiusX: 7.2,
+        radiusY: 7.2,
     };
 
     unsafe {
@@ -2336,9 +2621,10 @@ fn draw_slider_track(
         rt.FillRoundedRectangle(&bg_rr, brush);
         brush.SetColor(&acc_c);
         rt.FillRoundedRectangle(&fg_rr, brush);
-        rt.FillEllipse(&thumb_outer, brush);
-        brush.SetColor(&thumb_fill);
-        rt.FillEllipse(&thumb_inner, brush);
+        brush.SetColor(&thumb_center);
+        rt.FillEllipse(&thumb, brush);
+        brush.SetColor(&thumb_ring);
+        rt.DrawEllipse(&thumb, brush, 1.6, None);
     }
 }
 
@@ -2361,24 +2647,29 @@ fn draw_segmented_group(
     let rt: &ID2D1RenderTarget = dc;
     let outer_rr = D2D1_ROUNDED_RECT {
         rect,
-        radiusX: 8.0,
-        radiusY: 8.0,
+        radiusX: 9.0,
+        radiusY: 9.0,
     };
-    let outer_bg = to_d2d_color(tokens.keycap_fill);
-    let outer_bd = to_d2d_color(if focused_index.is_some() {
-        with_alpha(tokens.accent, 0.55)
+    let outer_bg = to_d2d_color(if tokens.is_dark {
+        Color::rgba(255, 255, 255, 0.06)
     } else {
-        tokens.divider
+        Color::rgba(15, 23, 42, 0.05)
+    });
+    let outer_bd = to_d2d_color(if focused_index.is_some() {
+        with_alpha(tokens.accent, 0.62)
+    } else {
+        tokens.keycap_border
     });
     unsafe {
         brush.SetColor(&outer_bg);
         rt.FillRoundedRectangle(&outer_rr, brush);
         brush.SetColor(&outer_bd);
-        rt.DrawRoundedRectangle(&outer_rr, brush, if focused_index.is_some() { 1.1 } else { 0.75 }, None);
+        rt.DrawRoundedRectangle(&outer_rr, brush, if focused_index.is_some() { 1.15 } else { 0.8 }, None);
     }
 
-    let pad = 2.5;
+    let pad = 3.0;
     let cell_w = ((rect.right - rect.left) - pad * 2.0) / (options.len() as f32);
+    let on_acc = tokens.on_accent();
     for (idx, opt) in options.iter().enumerate() {
         let cr = D2D_RECT_F {
             left: rect.left + pad + (idx as f32) * cell_w,
@@ -2393,28 +2684,28 @@ fn draw_segmented_group(
         if is_active || is_pending || is_focused {
             let rr = D2D1_ROUNDED_RECT {
                 rect: cr,
-                radiusX: 6.0,
-                radiusY: 6.0,
+                radiusX: 6.5,
+                radiusY: 6.5,
             };
             let bg = to_d2d_color(if is_pending {
-                with_alpha(tokens.warning, 0.18)
+                with_alpha(tokens.warning, 0.22)
             } else if is_active {
-                tokens.accent_soft
+                tokens.accent
             } else {
-                Color::rgba(255, 255, 255, if tokens.is_dark { 0.06 } else { 0.45 })
+                Color::rgba(255, 255, 255, if tokens.is_dark { 0.08 } else { 0.65 })
             });
             let bd = to_d2d_color(if is_focused {
-                tokens.accent
+                if is_active { on_acc } else { tokens.accent }
             } else if is_pending {
-                with_alpha(tokens.warning, 0.55)
+                with_alpha(tokens.warning, 0.65)
             } else {
-                with_alpha(tokens.accent, 0.36)
+                with_alpha(on_acc, 0.20)
             });
             unsafe {
                 brush.SetColor(&bg);
                 rt.FillRoundedRectangle(&rr, brush);
                 brush.SetColor(&bd);
-                rt.DrawRoundedRectangle(&rr, brush, if is_focused { 1.4 } else { 0.75 }, None);
+                rt.DrawRoundedRectangle(&rr, brush, if is_focused { 1.35 } else { 0.75 }, None);
             }
         }
         formats.draw_text_center(
@@ -2425,8 +2716,10 @@ fn draw_segmented_group(
             cr,
             if is_pending {
                 tokens.warning
-            } else if is_active || is_focused {
-                tokens.accent
+            } else if is_active {
+                on_acc
+            } else if is_focused {
+                tokens.text_primary
             } else {
                 tokens.text_secondary
             },
@@ -2447,11 +2740,11 @@ fn draw_layout_grid(
     out_rects: &mut Vec<(usize, D2D_RECT_F)>,
 ) {
     let rt: &ID2D1RenderTarget = dc;
-    let gap = 8.0;
-    let cols = 2usize;
-    let rows = 2usize;
-    let cw = ((rect.right - rect.left) - gap).max(20.0) / cols as f32;
-    let ch = ((rect.bottom - rect.top) - gap).max(20.0) / rows as f32;
+    let gap = 10.0;
+    let single_row = (rect.right - rect.left) >= 420.0;
+    let (cols, rows) = if single_row { (4usize, 1usize) } else { (2usize, 2usize) };
+    let cw = ((rect.right - rect.left) - gap * (cols as f32 - 1.0)).max(24.0) / cols as f32;
+    let ch = ((rect.bottom - rect.top) - gap * (rows as f32 - 1.0)).max(24.0) / rows as f32;
 
     for (idx, layout) in layouts.iter().take(4).enumerate() {
         let c = idx % cols;
@@ -2468,80 +2761,89 @@ fn draw_layout_grid(
         let focused = focused_index == Some(idx);
         let rr = D2D1_ROUNDED_RECT {
             rect: card,
-            radiusX: 8.0,
-            radiusY: 8.0,
+            radiusX: 10.0,
+            radiusY: 10.0,
         };
         let bg = to_d2d_color(if active || focused {
-            tokens.accent_soft
+            tokens.selection_fill
+        } else if tokens.is_dark {
+            Color::rgba(255, 255, 255, 0.04)
         } else {
-            tokens.keycap_fill
+            Color::rgba(255, 255, 255, 0.65)
         });
         let bd = to_d2d_color(if focused {
             tokens.accent
         } else if active {
-            with_alpha(tokens.accent, 0.55)
+            with_alpha(tokens.accent, 0.72)
         } else {
-            tokens.divider
+            tokens.keycap_border
         });
         unsafe {
             brush.SetColor(&bg);
             rt.FillRoundedRectangle(&rr, brush);
             brush.SetColor(&bd);
-            rt.DrawRoundedRectangle(&rr, brush, if focused { 1.75 } else if active { 1.25 } else { 0.75 }, None);
+            rt.DrawRoundedRectangle(&rr, brush, if focused || active { 1.6 } else { 0.85 }, None);
         }
 
-        // Minimalist wireframe monitor panes with generous vertical aspect ratio.
+        // Centered proportional 16:10 wireframe monitor icon above label (matching guz-monitor.png).
+        let label_h = 24.0;
+        let avail_w = (cw - 28.0).max(24.0);
+        let avail_h = (ch - label_h - 18.0).max(20.0);
+        let wire_w = avail_w.min(avail_h * 1.55).min(68.0);
+        let wire_h = (wire_w / 1.55).min(avail_h);
+        let cx = (card.left + card.right) * 0.5;
+        let wire_top = card.top + ((ch - label_h) - wire_h) * 0.5 + 2.0;
         let bezel = D2D_RECT_F {
-            left: card.left + 10.0,
-            top: card.top + 8.0,
-            right: card.right - 10.0,
-            bottom: (card.bottom - 24.0).max(card.top + 36.0),
+            left: cx - wire_w * 0.5,
+            top: wire_top,
+            right: cx + wire_w * 0.5,
+            bottom: wire_top + wire_h,
         };
         let bw = (bezel.right - bezel.left).max(1.0);
         let bh = (bezel.bottom - bezel.top).max(1.0);
-        let pane_fill = to_d2d_color(if active {
-            with_alpha(tokens.accent, 0.30)
+        let pane_fill = to_d2d_color(if active || focused {
+            with_alpha(tokens.accent, 0.22)
         } else {
-            with_alpha(tokens.text_muted, 0.14)
+            with_alpha(tokens.text_muted, 0.10)
         });
-        let pane_edge = to_d2d_color(if active {
+        let pane_edge = to_d2d_color(if active || focused {
             tokens.accent
         } else {
-            with_alpha(tokens.text_muted, 0.45)
+            with_alpha(tokens.text_secondary, 0.65)
         });
 
         for &(px, py, pw, ph) in layout.panes {
             let pr = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
-                    left: bezel.left + px * bw + 1.5,
-                    top: bezel.top + py * bh + 1.5,
-                    right: bezel.left + (px + pw) * bw - 1.5,
-                    bottom: bezel.top + (py + ph) * bh - 1.5,
+                    left: bezel.left + px * bw + 1.0,
+                    top: bezel.top + py * bh + 1.0,
+                    right: bezel.left + (px + pw) * bw - 1.0,
+                    bottom: bezel.top + (py + ph) * bh - 1.0,
                 },
-                radiusX: 2.5,
-                radiusY: 2.5,
+                radiusX: 2.0,
+                radiusY: 2.0,
             };
             unsafe {
                 brush.SetColor(&pane_fill);
                 rt.FillRoundedRectangle(&pr, brush);
                 brush.SetColor(&pane_edge);
-                rt.DrawRoundedRectangle(&pr, brush, 0.9, None);
+                rt.DrawRoundedRectangle(&pr, brush, 1.0, None);
             }
         }
 
         formats.draw_text_center(
             dc,
             brush,
-            &formats.keycap,
+            &formats.subtitle,
             layout.label,
             D2D_RECT_F {
                 left: card.left + 4.0,
-                top: (card.bottom - 20.0).max(bezel.bottom + 2.0),
+                top: (card.bottom - label_h).max(bezel.bottom + 2.0),
                 right: card.right - 4.0,
                 bottom: card.bottom - 4.0,
             },
-            if active {
-                tokens.accent
+            if active || focused {
+                tokens.text_primary
             } else {
                 tokens.text_secondary
             },
@@ -2566,9 +2868,14 @@ fn draw_toggle_switch(
     let track_c = to_d2d_color(if enabled {
         tokens.accent
     } else if tokens.is_dark {
-        Color::rgba(255, 255, 255, 0.14)
+        Color::rgba(255, 255, 255, 0.08)
     } else {
-        Color::rgba(15, 23, 42, 0.14)
+        Color::rgba(15, 23, 42, 0.08)
+    });
+    let border_c = to_d2d_color(if enabled {
+        tokens.accent
+    } else {
+        tokens.keycap_border
     });
     let knob_x = if enabled {
         rect.right - r
@@ -2580,13 +2887,23 @@ fn draw_toggle_switch(
             x: knob_x,
             y: rect.top + r,
         },
-        radiusX: r - 3.0,
-        radiusY: r - 3.0,
+        radiusX: r - 3.5,
+        radiusY: r - 3.5,
     };
-    let knob_c = to_d2d_color(Color::rgba(255, 255, 255, 1.0));
+    let knob_c = to_d2d_color(if enabled {
+        tokens.on_accent()
+    } else if tokens.is_dark {
+        Color::rgba(203, 213, 225, 0.92)
+    } else {
+        Color::rgba(71, 85, 105, 0.90)
+    });
     unsafe {
         brush.SetColor(&track_c);
         rt.FillRoundedRectangle(&rr, brush);
+        if !enabled {
+            brush.SetColor(&border_c);
+            rt.DrawRoundedRectangle(&rr, brush, 1.0, None);
+        }
         brush.SetColor(&knob_c);
         rt.FillEllipse(&knob, brush);
     }

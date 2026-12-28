@@ -10,7 +10,8 @@ use core::mem::ManuallyDrop;
 use windows::Foundation::Numerics::{Matrix3x2, Vector2};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, HWND};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
+    D2D1_FIGURE_END_CLOSED, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
@@ -18,10 +19,11 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_DASH_STYLE_SOLID, D2D1_DEBUG_LEVEL_NONE, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
     D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_OPTIONS, D2D1_FACTORY_TYPE_SINGLE_THREADED,
     D2D1_GAMMA_2_2, D2D1_LINE_JOIN_ROUND, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1_UNIT_MODE_DIPS,
-    D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory, ID2D1Factory1,
-    ID2D1Image,
-    ID2D1LinearGradientBrush, ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1_QUADRATIC_BEZIER_SEGMENT, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1_UNIT_MODE_DIPS, D2D1CreateFactory, ID2D1Bitmap1,
+    ID2D1Device, ID2D1DeviceContext, ID2D1Factory, ID2D1Factory1, ID2D1Image,
+    ID2D1LinearGradientBrush, ID2D1PathGeometry, ID2D1RenderTarget, ID2D1SolidColorBrush,
+    ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
@@ -84,6 +86,7 @@ pub struct D2DSurface {
     border_brush_dark: ID2D1LinearGradientBrush,
     border_brush_light: ID2D1LinearGradientBrush,
     round_stroke: ID2D1StrokeStyle,
+    sparkle_geo: ID2D1PathGeometry,
     dc: ID2D1DeviceContext,
     _d2d_device: ID2D1Device,
     _d2d_factory: ID2D1Factory1,
@@ -208,6 +211,7 @@ impl D2DSurface {
             dashOffset: 0.0,
         };
         let round_stroke = unsafe { ID2D1Factory::CreateStrokeStyle(&d2d_factory, &stroke_props, None)? };
+        let sparkle_geo = create_sparkle_geometry(&d2d_factory)?;
 
         Ok(Self {
             target_bitmap: Some(target_bitmap),
@@ -215,6 +219,7 @@ impl D2DSurface {
             border_brush_dark,
             border_brush_light,
             round_stroke,
+            sparkle_geo,
             dc,
             _d2d_device: d2d_device,
             _d2d_factory: d2d_factory,
@@ -386,6 +391,11 @@ impl D2DSurface {
         &self.round_stroke
     }
 
+    #[inline]
+    pub fn sparkle_geo(&self) -> &ID2D1PathGeometry {
+        &self.sparkle_geo
+    }
+
     /// Returns the cached vertical specular border gradient brush matched to `height_dp`.
     pub fn border_brush(&mut self, is_dark: bool, height_dp: f32) -> &ID2D1LinearGradientBrush {
         if (height_dp - self.cached_border_h).abs() > 0.25 {
@@ -528,4 +538,33 @@ fn create_border_gradient(
         },
     };
     unsafe { rt.CreateLinearGradientBrush(&props, None, &collection) }
+}
+
+/// Builds a reusable unit 4-point sparkle star geometry centered at `(0, 0)` with radius `1.0`.
+fn create_sparkle_geometry(factory: &ID2D1Factory1) -> Result<ID2D1PathGeometry> {
+    let geo = unsafe { ID2D1Factory::CreatePathGeometry(factory)? };
+    let sink = unsafe { geo.Open()? };
+    let c = 0.16f32;
+    unsafe {
+        sink.BeginFigure(Vector2 { x: 0.0, y: -1.0 }, D2D1_FIGURE_BEGIN_FILLED);
+        sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT {
+            point1: Vector2 { x: c, y: -c },
+            point2: Vector2 { x: 1.0, y: 0.0 },
+        });
+        sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT {
+            point1: Vector2 { x: c, y: c },
+            point2: Vector2 { x: 0.0, y: 1.0 },
+        });
+        sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT {
+            point1: Vector2 { x: -c, y: c },
+            point2: Vector2 { x: -1.0, y: 0.0 },
+        });
+        sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT {
+            point1: Vector2 { x: -c, y: -c },
+            point2: Vector2 { x: 0.0, y: -1.0 },
+        });
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink.Close()?;
+    }
+    Ok(geo)
 }

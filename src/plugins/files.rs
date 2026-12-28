@@ -355,17 +355,17 @@ impl LauncherPlugin for FilesPlugin {
                     },
                     ActionItem {
                         label: "Copy Path",
-                        shortcut: "Ctrl+Shift+C",
+                        shortcut: "Ctrl+C",
                         kind: ActionKind::CopyPath,
                         badge: None,
                         icon: BuiltinIcon::Clipboard,
                     },
                     ActionItem {
-                        label: "Move to Recycle Bin",
-                        shortcut: "Hold ↵",
+                        label: "Hold to Delete (Recycle Bin)",
+                        shortcut: "",
                         kind: ActionKind::Remove,
-                        badge: Some("Hold".to_string()),
-                        icon: BuiltinIcon::Warning,
+                        badge: Some("Hold ↵".to_string()),
+                        icon: BuiltinIcon::Trash,
                     },
                 ],
             });

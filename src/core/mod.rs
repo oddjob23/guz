@@ -72,6 +72,9 @@ pub enum BuiltinIcon {
     Pin,
     Shield,
     Warning,
+    Trash,
+    Keyboard,
+    Globe,
 }
 
 /// Optional rich inline control rendered in the row or right-hand preview pane.
@@ -111,6 +114,16 @@ pub enum InlineControl {
     LayoutGrid {
         layouts: Vec<LayoutOption>,
         active_index: usize,
+    },
+    ShortcutHint {
+        keys: String,
+        alternate: Option<String>,
+        description: String,
+    },
+    ClipboardPreview {
+        kind_label: String,
+        captured_label: String,
+        snippet_lines: Vec<String>,
     },
 }
 
@@ -323,19 +336,19 @@ pub struct ThemeTokens {
 impl ThemeTokens {
     pub const DARK: Self = Self {
         is_dark: true,
-        glass_tint: Color::rgba(22, 26, 34, 0.78),
-        elevated_card: Color::rgba(34, 39, 49, 0.68),
-        border_top: Color::rgba(255, 255, 255, 0.17),
-        border_bottom: Color::rgba(255, 255, 255, 0.06),
-        divider: Color::rgba(255, 255, 255, 0.08),
-        selection_fill: Color::rgba(96, 165, 250, 0.14),
-        accent: Color::rgba(96, 165, 250, 1.0),
-        accent_soft: Color::rgba(96, 165, 250, 0.20),
+        glass_tint: Color::rgba(20, 25, 34, 0.84),
+        elevated_card: Color::rgba(30, 36, 48, 0.76),
+        border_top: Color::rgba(255, 255, 255, 0.18),
+        border_bottom: Color::rgba(255, 255, 255, 0.07),
+        divider: Color::rgba(255, 255, 255, 0.09),
+        selection_fill: Color::rgba(96, 165, 250, 0.16),
+        accent: Color::rgba(59, 130, 246, 1.0),
+        accent_soft: Color::rgba(59, 130, 246, 0.22),
         text_primary: Color::rgba(248, 250, 252, 1.0),
         text_secondary: Color::rgba(176, 187, 204, 1.0),
-        text_muted: Color::rgba(130, 143, 163, 1.0),
+        text_muted: Color::rgba(134, 148, 169, 1.0),
         keycap_fill: Color::rgba(255, 255, 255, 0.08),
-        keycap_border: Color::rgba(255, 255, 255, 0.12),
+        keycap_border: Color::rgba(255, 255, 255, 0.14),
         success: Color::rgba(52, 211, 153, 1.0),
         warning: Color::rgba(251, 191, 36, 1.0),
         danger: Color::rgba(248, 113, 113, 1.0),
@@ -343,23 +356,34 @@ impl ThemeTokens {
 
     pub const LIGHT: Self = Self {
         is_dark: false,
-        glass_tint: Color::rgba(248, 250, 252, 0.78),
-        elevated_card: Color::rgba(255, 255, 255, 0.76),
-        border_top: Color::rgba(255, 255, 255, 0.90),
-        border_bottom: Color::rgba(15, 23, 42, 0.08),
-        divider: Color::rgba(15, 23, 42, 0.08),
-        selection_fill: Color::rgba(37, 99, 235, 0.10),
-        accent: Color::rgba(37, 99, 235, 1.0),
-        accent_soft: Color::rgba(37, 99, 235, 0.16),
+        glass_tint: Color::rgba(244, 248, 249, 0.84),
+        elevated_card: Color::rgba(255, 255, 255, 0.88),
+        border_top: Color::rgba(255, 255, 255, 0.94),
+        border_bottom: Color::rgba(15, 23, 42, 0.10),
+        divider: Color::rgba(15, 23, 42, 0.09),
+        selection_fill: Color::rgba(13, 148, 136, 0.11),
+        accent: Color::rgba(13, 148, 136, 1.0),
+        accent_soft: Color::rgba(13, 148, 136, 0.15),
         text_primary: Color::rgba(15, 23, 42, 1.0),
         text_secondary: Color::rgba(71, 85, 105, 1.0),
         text_muted: Color::rgba(100, 116, 139, 1.0),
-        keycap_fill: Color::rgba(15, 23, 42, 0.06),
-        keycap_border: Color::rgba(15, 23, 42, 0.10),
+        keycap_fill: Color::rgba(15, 23, 42, 0.05),
+        keycap_border: Color::rgba(15, 23, 42, 0.12),
         success: Color::rgba(5, 150, 105, 1.0),
         warning: Color::rgba(217, 119, 6, 1.0),
         danger: Color::rgba(220, 38, 38, 1.0),
     };
+
+    /// High-contrast foreground color (white or slate) for text placed on a solid `accent` pill.
+    #[inline]
+    pub fn on_accent(&self) -> Color {
+        let lum = 0.2126 * self.accent.r + 0.7152 * self.accent.g + 0.0722 * self.accent.b;
+        if lum > 0.68 {
+            Color::rgba(15, 23, 42, 1.0)
+        } else {
+            Color::rgba(255, 255, 255, 1.0)
+        }
+    }
 
     pub const fn for_dark(is_dark: bool) -> Self {
         if is_dark {

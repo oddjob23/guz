@@ -222,7 +222,7 @@ fn build_calc_item(
             badge,
             secondary,
         }),
-        preview_meta: vec![("Expression", expr.to_string())],
+        preview_meta: Vec::new(),
         actions: vec![
             ActionItem {
                 label: "Copy Result",
