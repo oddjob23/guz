@@ -3,19 +3,21 @@
 //! and Day-0 performance telemetry.
 
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 
 use crate::core::{
-    ActionKind, Category, ExecOutcome, IconRef, PluginToggle, QueryCtx, UiMode, UiState,
-    WM_APP_ICON_READY, WM_APP_INDEX_READY, WM_APP_MONITOR_STATE, WM_APP_PLUGIN_INVALIDATE,
+    ActionKind, Category, ExecOutcome, IconRef, InlineControl, PluginToggle, QueryCtx, UiMode,
+    UiState, WM_APP_ICON_READY, WM_APP_INDEX_READY, WM_APP_MONITOR_STATE, WM_APP_PLUGIN_INVALIDATE,
     WindowCommand,
 };
 use crate::icons::{IconLoader, IconTile};
 use crate::indexer::{Indexer, IndexerConfig, build_synthetic_index, path_bins::PathScanConfig};
 use crate::launch::{copy_text_to_clipboard, launch_target, move_to_recycle_bin, reveal_in_explorer};
-use crate::matcher::{FrecencyStore, FuzzyMatcher};
+use crate::matcher::{
+    FrecencyStore, FuzzyMatcher, PredictionContext, case_insensitive_suffix, time_bucket,
+};
 use crate::perf::{
     FrameTracker, ProcessSampler, SmokeBreakdown, qpc_frequency, qpc_now_ticks,
     snapshot_to_json_extended, ticks_to_ms, trim_working_set,
@@ -28,10 +30,10 @@ use crate::window::{
     WM_APP_EXEC_SECONDARY, WM_APP_HOTKEY_GUARD_CHANGED, WM_APP_IDLE_TRIM, WM_APP_OPEN_SETTINGS,
     WM_APP_SELECT_CATEGORY, WM_APP_SETTINGS_SPACE, WM_APP_SHIFT_TAB, WindowCallbacks, WindowHost,
     acquire_single_instance, active_monitor_geometry, begin_window_drag_hwnd, clamp_window_origin,
-    clear_hwnd_input, dpi_scale_for_hwnd, enable_per_monitor_dpi_v2, hide_hwnd,
-    is_hotkey_manual_paused_hwnd, is_hwnd_visible, move_hwnd_xy, register_hotkey_spec_hwnd,
-    resize_hwnd_px, select_all_hwnd_input, set_backdrop_hwnd, set_caret_blink_timer,
-    set_hotkey_guard_config_hwnd, set_hwnd_input, set_idle_trim_timer,
+    clear_hwnd_input, dpi_scale_for_hwnd, enable_per_monitor_dpi_v2, foreground_exe_name,
+    hide_hwnd, is_hotkey_manual_paused_hwnd, is_hwnd_visible, move_hwnd_xy,
+    register_hotkey_spec_hwnd, resize_hwnd_px, select_all_hwnd_input, set_backdrop_hwnd,
+    set_caret_blink_timer, set_hotkey_guard_config_hwnd, set_hwnd_input, set_idle_trim_timer,
     set_prefer_horizontal_adjust_hwnd, set_settings_mode_hwnd, set_suppress_focus_hide_hwnd,
     show_hwnd_at_origin, show_hwnd_with_monitor, system_is_dark, toggle_hotkey_manual_pause_hwnd,
     tokens_for_mode, wake_message_loop_hwnd,
@@ -40,6 +42,16 @@ use crate::window::{
 const MAX_VISIBLE_ROWS: usize = 6;
 const SLIDER_STEP: i32 = 5;
 const HOLD_DELETE_DURATION_S: f32 = 0.75;
+const SEQUENCE_WINDOW: Duration = Duration::from_secs(900);
+const COMMAND_AUTOCOMPLETE_WORDS: &[&str] = &[
+    "monitor",
+    "clipboard",
+    "settings",
+    "language",
+    "screenshot",
+    "shortcuts",
+    "calculator",
+];
 
 #[derive(Clone, Copy)]
 struct HoldDelete {
@@ -70,6 +82,9 @@ pub struct GuzApp {
     dragging_slider: Option<usize>,
     hold_delete: Option<HoldDelete>,
     last_visible_height_px: u32,
+    active_fg_app: Option<String>,
+    last_launched_id: Option<String>,
+    last_launched_at: Option<Instant>,
     suppress_auto_hide: bool,
     force_dirty: bool,
 }
@@ -163,6 +178,9 @@ impl GuzApp {
             dragging_slider: None,
             hold_delete: None,
             last_visible_height_px: init_height_px,
+            active_fg_app: None,
+            last_launched_id: None,
+            last_launched_at: None,
             suppress_auto_hide: false,
             force_dirty: true,
         };
@@ -220,6 +238,8 @@ impl GuzApp {
     fn show_overlay(&mut self) {
         self.frame_tracker.mark_wake_start();
         set_idle_trim_timer(self.hwnd, false);
+        // Capture foreground app BEFORE Guz takes focus so context prediction knows where the user came from.
+        self.active_fg_app = foreground_exe_name(self.hwnd);
 
         let target_h_dp = self.state.mode.target_height_dp();
         let (custom_origin, mon) = if self.config.remember_window_position
@@ -351,6 +371,34 @@ impl GuzApp {
         set_idle_trim_timer(self.hwnd, true);
     }
 
+    fn record_item_interaction(&mut self, item_id: &str) {
+        let now_s = epoch_now_s();
+        let prev = match (self.last_launched_id.as_deref(), self.last_launched_at) {
+            (Some(id), Some(at)) if at.elapsed() <= SEQUENCE_WINDOW => Some(id.to_owned()),
+            _ => None,
+        };
+        let fg = self.active_fg_app.clone();
+        let ctx = PredictionContext {
+            fg_app: fg.as_deref(),
+            prev_item_id: prev.as_deref(),
+            time_bucket: time_bucket(now_s),
+        };
+        self.frecency.record_interaction(item_id, &self.state.query, &ctx);
+        self.last_launched_id = Some(item_id.to_owned());
+        self.last_launched_at = Some(Instant::now());
+    }
+
+    fn refresh_ghost_suggestion(&mut self) {
+        self.state.ghost_suggestion = compute_ghost_suffix(
+            self.state.mode,
+            &self.state.query,
+            self.state.caret,
+            self.state.selection_anchor,
+            &self.state.results,
+            &self.frecency,
+        );
+    }
+
     fn recompute_results(&mut self) {
         self.recompute_results_inner(false);
     }
@@ -417,14 +465,25 @@ impl GuzApp {
                 let snapshot = self.indexer.snapshot();
                 let max_results = self.config.max_results.clamp(4, 24);
                 let mut total = 0usize;
+                let now_s = epoch_now_s();
+                let prev_item_id = match (self.last_launched_id.as_deref(), self.last_launched_at) {
+                    (Some(id), Some(at)) if at.elapsed() <= SEQUENCE_WINDOW => Some(id),
+                    _ => None,
+                };
+                let pred_ctx = PredictionContext {
+                    fg_app: self.active_fg_app.as_deref(),
+                    prev_item_id,
+                    time_bucket: time_bucket(now_s),
+                };
                 let include_apps =
                     matches!(self.state.active_category, Category::All | Category::Apps);
                 if include_apps {
-                    total += self.matcher.match_apps_filtered(
+                    total += self.matcher.match_apps_with_context(
                         trimmed,
                         self.state.active_category,
                         &snapshot,
                         &self.frecency,
+                        &pred_ctx,
                         max_results,
                         &mut self.state.results,
                     );
@@ -442,6 +501,18 @@ impl GuzApp {
                 let plugin_added = self.state.results.len().saturating_sub(before_plugins);
                 total += plugin_added;
 
+                if plugin_added > 0 && !self.frecency.is_empty() {
+                    let q_lower = trimmed.to_lowercase();
+                    let scorer = self.frecency.context_scorer(&q_lower, &pred_ctx, now_s);
+                    for item in &mut self.state.results[before_plugins..] {
+                        if item.plugin_id != "calc" && item.plugin_id != "clipboard" {
+                            let boost = self.frecency.boost_at(&item.id, now_s)
+                                + scorer.extra_boost(&item.id);
+                            item.score = item.score.saturating_add(boost as i32);
+                        }
+                    }
+                }
+
                 self.state.results.sort_by(|a, b| b.score.cmp(&a.score));
                 if self.state.results.len() > max_results {
                     self.state.results.truncate(max_results);
@@ -449,6 +520,8 @@ impl GuzApp {
                 self.state.total_matches = total;
             }
         }
+
+        self.refresh_ghost_suggestion();
 
         if self.state.mode != UiMode::Compact {
             for item in &self.state.results {
@@ -677,6 +750,7 @@ impl GuzApp {
                 ActionKind::RunElevated => {
                     let snap = self.indexer.snapshot();
                     if let Some(entry) = snap.entries.iter().find(|e| e.id == item.id) {
+                        self.record_item_interaction(&item.id);
                         ExecOutcome::Launch {
                             target: entry.target.clone(),
                             args: entry.args.clone(),
@@ -689,14 +763,14 @@ impl GuzApp {
                     }
                 }
                 ActionKind::Pin => {
-                    self.frecency.record_launch(&item.id);
+                    self.record_item_interaction(&item.id);
                     self.set_toast("Boosted ranking");
                     return;
                 }
                 _ => {
                     let snap = self.indexer.snapshot();
                     if let Some(entry) = snap.entries.iter().find(|e| e.id == item.id) {
-                        self.frecency.record_launch(&item.id);
+                        self.record_item_interaction(&item.id);
                         ExecOutcome::Launch {
                             target: entry.target.clone(),
                             args: entry.args.clone(),
@@ -713,6 +787,12 @@ impl GuzApp {
             return;
         }
 
+        if matches!(effective_action, ActionKind::Primary | ActionKind::RunElevated)
+            && item.plugin_id != "calc"
+            && item.plugin_id != "clipboard"
+        {
+            self.record_item_interaction(&item.id);
+        }
         let outcome = self.plugins.execute(&item.plugin_id, &item.id, effective_action);
         self.handle_outcome(outcome);
     }
@@ -722,6 +802,7 @@ impl GuzApp {
             ExecOutcome::Dismiss => {
                 clear_hwnd_input(self.hwnd);
                 self.state.query.clear();
+                self.state.ghost_suggestion.clear();
                 self.state.caret = 0;
                 self.state.selection_anchor = 0;
                 self.state.mode = UiMode::Compact;
@@ -762,6 +843,7 @@ impl GuzApp {
                     Ok(()) => {
                         clear_hwnd_input(self.hwnd);
                         self.state.query.clear();
+                        self.state.ghost_suggestion.clear();
                         self.state.caret = 0;
                         self.state.selection_anchor = 0;
                         self.state.mode = UiMode::Compact;
@@ -919,7 +1001,28 @@ impl WindowCallbacks for GuzApp {
                 if text_changed {
                     self.recompute_results_inner(true);
                 } else {
+                    self.refresh_ghost_suggestion();
                     self.force_dirty = true;
+                }
+            }
+            WindowCommand::AcceptGhost => {
+                if !self.state.ghost_suggestion.is_empty()
+                    && self.state.caret == self.state.query.len()
+                    && self.state.selection_anchor == self.state.caret
+                {
+                    let mut completed = String::with_capacity(
+                        self.state.query.len() + self.state.ghost_suggestion.len(),
+                    );
+                    completed.push_str(&self.state.query);
+                    completed.push_str(&self.state.ghost_suggestion);
+                    set_hwnd_input(self.hwnd, &completed);
+                    self.state.caret = completed.len();
+                    self.state.selection_anchor = completed.len();
+                    self.state.query = completed;
+                    self.state.ghost_suggestion.clear();
+                    self.state.caret_visible = true;
+                    set_caret_blink_timer(self.hwnd, true);
+                    self.recompute_results_inner(true);
                 }
             }
             WindowCommand::MoveSelection(delta) => {
@@ -1085,6 +1188,7 @@ impl WindowCallbacks for GuzApp {
                     if !self.state.query.is_empty() {
                         clear_hwnd_input(self.hwnd);
                         self.state.query.clear();
+                        self.state.ghost_suggestion.clear();
                         self.state.caret = 0;
                         self.state.selection_anchor = 0;
                     }
@@ -1756,4 +1860,108 @@ mod tests {
             (UiMode::Compact, Category::All)
         );
     }
+
+    #[test]
+    fn ghost_suffix_completes_top_result_history_and_commands() {
+        let mut frec = FrecencyStore::in_memory();
+        let ctx = PredictionContext::default();
+        frec.record_interaction_at("sys:lang", "language", &ctx, epoch_now_s());
+
+        let brave = crate::core::ResultItem {
+            id: "app:brave".into(),
+            plugin_id: "apps",
+            category: Category::Apps,
+            title: "Brave Browser".into(),
+            subtitle: String::new(),
+            score: 900,
+            icon: IconRef::Builtin(crate::core::BuiltinIcon::App),
+            shortcut_hint: None,
+            badge: None,
+            inline_control: None,
+            preview_meta: Vec::new(),
+            actions: Vec::new(),
+        };
+
+        // Top result title takes priority.
+        assert_eq!(
+            compute_ghost_suffix(UiMode::Search, "br", 2, 2, &[brave.clone()], &frec),
+            "ave Browser"
+        );
+        // Caret not at end suppresses ghost text.
+        assert_eq!(
+            compute_ghost_suffix(UiMode::Search, "br", 1, 1, &[brave.clone()], &frec),
+            ""
+        );
+        // Learned query history completes non-app searches.
+        assert_eq!(
+            compute_ghost_suffix(UiMode::Search, "lan", 3, 3, &[], &frec),
+            "guage"
+        );
+        // Built-in command keyword fallback for >= 2 chars.
+        assert_eq!(
+            compute_ghost_suffix(UiMode::Search, "mo", 2, 2, &[], &frec),
+            "nitor"
+        );
+        // Calculator expressions never show ghost noise.
+        let mut calc = brave;
+        calc.inline_control = Some(InlineControl::CalcHero {
+            expression: "2+2".into(),
+            value: "4".into(),
+            badge: Some("Calc".into()),
+            secondary: None,
+        });
+        assert_eq!(
+            compute_ghost_suffix(UiMode::Search, "2+2", 3, 3, &[calc], &frec),
+            ""
+        );
+    }
+}
+
+#[inline]
+fn epoch_now_s() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn compute_ghost_suffix(
+    mode: UiMode,
+    query: &str,
+    caret: usize,
+    selection_anchor: usize,
+    results: &[crate::core::ResultItem],
+    frecency: &FrecencyStore,
+) -> String {
+    if mode != UiMode::Search
+        || query.is_empty()
+        || caret != query.len()
+        || selection_anchor != caret
+        || query.starts_with(char::is_whitespace)
+    {
+        return String::new();
+    }
+
+    if let Some(top) = results.first() {
+        if matches!(top.inline_control, Some(InlineControl::CalcHero { .. })) {
+            return String::new();
+        }
+        if let Some(suffix) = case_insensitive_suffix(&top.title, query) {
+            return suffix.to_string();
+        }
+    }
+
+    if let Some(suffix) = frecency.suggest_history_suffix(query) {
+        return suffix;
+    }
+
+    if query.chars().count() >= 2 {
+        for &cmd in COMMAND_AUTOCOMPLETE_WORDS {
+            if let Some(suffix) = case_insensitive_suffix(cmd, query) {
+                return suffix.to_string();
+            }
+        }
+    }
+
+    String::new()
 }

@@ -11,7 +11,7 @@ pub use backdrop::{
     MonitorInfo, active_monitor_geometry, apply_backdrop, clamp_window_origin, dpi_scale_for_hwnd,
     enable_per_monitor_dpi_v2, monitor_geometry_at_xy, monitor_geometry_for_hwnd,
 };
-pub use focus_guard::should_suppress_hotkey;
+pub use focus_guard::{foreground_exe_name, should_suppress_hotkey};
 pub use hotkey::{DEFAULT_HOTKEY_SPEC, HOTKEY_ID, HotkeyManager, HotkeyRegistration, parse_hotkey};
 pub use ime::{TextInputState, read_clipboard_text};
 pub use theme::{
@@ -1542,6 +1542,8 @@ fn handle_key(hwnd: HWND, state: &HostState, vk: u16, ctrl: bool, shift: bool, a
         x if x == VK_END.0 => {
             if state.input.borrow_mut().move_end(shift) {
                 state.push_query_changed();
+            } else if !shift && !state.prefer_horizontal_adjust.get() && !state.input.borrow().is_empty() {
+                state.push(PendingEvent::Command(WindowCommand::AcceptGhost));
             }
             true
         }
@@ -1565,8 +1567,13 @@ fn handle_key(hwnd: HWND, state: &HostState, vk: u16, ctrl: bool, shift: bool, a
                 let is_empty = state.input.borrow().is_empty();
                 if !shift && is_empty {
                     state.push(PendingEvent::Command(WindowCommand::CycleCategory(1)));
-                } else if !is_empty && state.input.borrow_mut().move_right(shift) {
-                    state.push_query_changed();
+                } else if !is_empty {
+                    if state.input.borrow_mut().move_right(shift) {
+                        state.push_query_changed();
+                    } else if !shift {
+                        // Caret is already at end of query with no selection: accept inline ghost suggestion.
+                        state.push(PendingEvent::Command(WindowCommand::AcceptGhost));
+                    }
                 }
             }
             true

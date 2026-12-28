@@ -37,6 +37,7 @@ Download from [GitHub Releases](https://github.com/oddjob23/guz/releases):
 | Keys | Action |
 | :--- | :--- |
 | `Alt + Space` | Show or hide Guz |
+| `Right` / `End` (at end of text) | Accept inline autofill suggestion |
 | `Left` / `Right` (empty bar) or `Ctrl + 1..7` | Switch category (`All`, `Apps`, `Files`, `Calc`, `Monitor`, `Clip`, `System`) |
 | `Tab` | Open action drawer, or move focus in Monitor Control |
 | `Enter` / `Ctrl + Enter` / `Shift + Enter` | Run / Run as admin / Secondary action |

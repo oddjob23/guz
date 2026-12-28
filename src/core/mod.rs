@@ -443,6 +443,7 @@ impl ThemeTokens {
 pub struct UiState {
     pub mode: UiMode,
     pub query: String,
+    pub ghost_suggestion: String,
     pub caret: usize,
     pub selection_anchor: usize,
     pub caret_visible: bool,
@@ -531,6 +532,7 @@ impl Default for UiState {
         Self {
             mode: UiMode::Compact,
             query: String::new(),
+            ghost_suggestion: String::new(),
             caret: 0,
             selection_anchor: 0,
             caret_visible: true,
@@ -567,6 +569,7 @@ pub enum WindowCommand {
     HideOverlay,
     FocusLost,
     QueryChanged(String, usize, usize),
+    AcceptGhost,
     MoveSelection(i32),
     AdjustHorizontal(i32),
     CycleCategory(i32),

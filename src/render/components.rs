@@ -378,6 +378,30 @@ pub fn draw_search_bar(
             text_rect,
             tokens.text_primary,
         );
+
+        // Inline ghost-text autofill right after the caret when cursor is at the end of input.
+        if !has_selection
+            && caret_byte == state.query.len()
+            && !state.ghost_suggestion.is_empty()
+        {
+            let typed_w = formats.measure_text_width(&state.query, &formats.query);
+            let ghost_left = text_rect.left + typed_w;
+            if ghost_left + 10.0 < text_rect.right {
+                formats.draw_text(
+                    dc,
+                    brush,
+                    &formats.query,
+                    &state.ghost_suggestion,
+                    D2D_RECT_F {
+                        left: ghost_left,
+                        top: text_rect.top,
+                        right: text_rect.right,
+                        bottom: text_rect.bottom,
+                    },
+                    with_alpha(tokens.text_muted, 0.56),
+                );
+            }
+        }
     }
 
     // Crisp solid accent caret aligned to the exact UTF-8 caret byte offset.

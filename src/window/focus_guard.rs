@@ -105,6 +105,39 @@ fn process_exe_name(pid: u32) -> Option<String> {
     Some(name.to_owned())
 }
 
+/// Returns the lowercase executable filename (e.g. `"code.exe"`) of the current foreground
+/// window, ignoring Guz itself and desktop shell surfaces.
+pub fn foreground_exe_name(self_hwnd: HWND) -> Option<String> {
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.0.is_null() || fg == self_hwnd {
+        return None;
+    }
+
+    let mut fg_pid: u32 = 0;
+    unsafe {
+        GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+    }
+    let self_pid = unsafe { GetCurrentProcessId() };
+    if fg_pid == 0 || fg_pid == self_pid {
+        return None;
+    }
+
+    let mut class_buf = [0u16; 128];
+    let class_len = unsafe { GetClassNameW(fg, &mut class_buf) };
+    if class_len > 0 {
+        let cls = String::from_utf16_lossy(&class_buf[..class_len as usize]);
+        if is_shell_desktop_class(&cls) {
+            return None;
+        }
+    }
+
+    let exe = process_exe_name(fg_pid)?.to_ascii_lowercase();
+    if exe.is_empty() || exe == "explorer.exe" {
+        return None;
+    }
+    Some(exe)
+}
+
 /// Returns a short reason string when Guz's global wake hotkey should be suppressed
 /// for the current foreground window (e.g. `"excluded_app"` or `"fullscreen"`).
 pub fn should_suppress_hotkey(

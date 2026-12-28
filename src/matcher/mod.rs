@@ -11,7 +11,9 @@ use crate::core::{
     ResultItem,
 };
 
-pub use self::frecency::FrecencyStore;
+pub use self::frecency::{
+    FrecencyStore, PredictionContext, case_insensitive_suffix, time_bucket,
+};
 use self::frecency::now_epoch_s;
 
 const BONUS_EXACT: i32 = 1_200;
@@ -76,6 +78,29 @@ impl FuzzyMatcher {
         max_results: usize,
         out: &mut Vec<ResultItem>,
     ) -> usize {
+        self.match_apps_with_context(
+            query,
+            category,
+            index,
+            frecency,
+            &PredictionContext::default(),
+            max_results,
+            out,
+        )
+    }
+
+    /// Matches indexed apps with prefix-memory and active-app/time/sequence context prediction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn match_apps_with_context(
+        &mut self,
+        query: &str,
+        category: Category,
+        index: &IndexSnapshot,
+        frecency: &FrecencyStore,
+        pred_ctx: &PredictionContext<'_>,
+        max_results: usize,
+        out: &mut Vec<ResultItem>,
+    ) -> usize {
         out.clear();
         if category != Category::All && category != Category::Apps {
             return 0;
@@ -93,11 +118,12 @@ impl FuzzyMatcher {
         let now_s = now_epoch_s();
         let has_frecency = !frecency.is_empty();
         let q = self.query_lower.as_str();
+        let ctx_scorer = frecency.context_scorer(q, pred_ctx, now_s);
 
         if q.is_empty() {
             for (idx, entry) in index.entries.iter().enumerate() {
                 let f_boost = if has_frecency {
-                    frecency.boost_at(&entry.id, now_s) as i32
+                    (frecency.boost_at(&entry.id, now_s) + ctx_scorer.extra_boost(&entry.id)) as i32
                 } else {
                     0
                 };
@@ -140,7 +166,7 @@ impl FuzzyMatcher {
                 };
 
                 let f_boost = if has_frecency {
-                    frecency.boost_at(&entry.id, now_s) as i32
+                    (frecency.boost_at(&entry.id, now_s) + ctx_scorer.extra_boost(&entry.id)) as i32
                 } else {
                     0
                 };
