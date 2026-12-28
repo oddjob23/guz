@@ -1,86 +1,67 @@
 # Guz
 
-**Ultra-lightweight native Rust Windows 11 launcher, utility bar, and display controller.**
+A fast app launcher, file search, and monitor controller for Windows 11, written in Rust directly on Win32 and Direct2D.
 
-Built with pure Win32 + Direct2D + DirectWrite + DirectComposition: **no Electron, no WebView2, no async runtime, 0.00% idle CPU**, and under **1 MB** single-file binary with zero external runtime dependencies.
+I built this because Windows Search is slow, Electron launchers eat hundreds of megabytes of RAM sitting in the tray, and vendor monitor apps take forever to open just to change brightness. Guz compiles to a single ~1.1 MB executable with no runtime dependencies, uses ~0% CPU when hidden, and follows your Windows theme and accent color.
 
-![Guz: Fast Native Windows 11 Launcher & Utility Bar](docs/assets/guz-hero.png)
+![Guz launcher](docs/assets/guz-hero.png)
 
 <table>
   <tr>
-    <td><img src="docs/assets/guz-monitor.png" alt="Guz Monitor &amp; Display Control" /></td>
-    <td><img src="docs/assets/guz-light-actions.png" alt="Guz Light Mode Accent Sync &amp; Action Drawer" /></td>
-  </tr>
-  <tr>
-    <td align="center"><sub><b>Monitor &amp; Display Control</b>: DDC/CI sliders, inputs, presets &amp; Easy Arrange</sub></td>
-    <td align="center"><sub><b>Windows Theme &amp; Accent Sync</b>: Light/Dark Mica + Hold-to-Delete Action Drawer</sub></td>
+    <td><img src="docs/assets/guz-monitor.png" alt="Monitor controls" /></td>
+    <td><img src="docs/assets/guz-light-actions.png" alt="Light mode and action drawer" /></td>
   </tr>
 </table>
 
----
+## What it does
 
-## Features
+Press `Alt+Space` to open a single search bar. You can drag it anywhere on screen and it remembers the position (reset it anytime from the tray menu).
 
-- **58 dp Spotlight Bar (`Alt+Space`):** Pure single-line search bar when empty; expands smoothly only when searching or cycling categories (`←` / `→` or `Ctrl+1..7`).
-- **Fuzzy App, File & Media Search:** Indexes Start Menu `.lnk` shortcuts, UWP/MSIX `shell:AppsFolder` apps, App Paths, and user folders (`Documents`, `Downloads`, `Desktop`, `Pictures`, `Videos`, `Music`) in a compact packed RAM index (~85 bytes/file: 250k files default, up to 1.5M+ files in 128 MB or 3M files in 256 MB) with configurable roots, exclusions, file/RAM limits, typo tolerance, frecency ranking, image dimension previews, and media filters (`img`, `vid`, `audio`, `media`). Deduplicates Microsoft Store vs Win32 entries automatically.
-- **Built-In Windows Shortcut Hints:** Instead of duplicating OS features, searching `language`, `screenshot`, `emoji`, `snap`, `task manager`, or `shortcuts` surfaces native Windows 11 shortcuts (`Win+Space`, `Win+Shift+S`, `Win+.`, `Win+Z`, `Ctrl+Shift+Esc`) with alternates and one-click copy.
-- **Inline Calculator, Units & Color Swatches:** Instant math, hex/binary literals, unit conversions, DPI scaling helpers, and color previews (`#60a5fa`).
-- **Privacy-First Clipboard History (`clip` / `Ctrl+6`):** 64-item ring buffer that automatically skips password-manager entries (`ExcludeClipboardContentFromMonitorProcessing`, `Clipboard Viewer Ignore` / KeePass, `CanIncludeInClipboardHistory = 0`, `CanUploadToCloudClipboard = 0`).
-- **Contextual Action Drawer (`Tab`):** Reveal in Explorer, copy target path/AUMID, run elevated, and **press-and-hold (0.75 s) Recycle Bin delete** with safety guards (never deletes OS/drive/profile roots or wildcards).
-- **Safe Monitor & Display Control (`monitor`):** Non-blocking DDC/CI brightness, contrast, volume, inputs, presets, and **Easy Arrange** window tiling on the active monitor. Read-only safe by default; blocks factory-reset VCP registers (`0x04/0x05/0x06/0x08/0x0A/0xB0`).
-- **Game Mode & Auto-Pause:** Event-driven `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` unregisters `Alt+Space` automatically in fullscreen/borderless games and any `disabled_apps` entry in `config.toml`, passing keys straight through to your game. Manual toggle in the tray menu and `Ctrl+,` Settings.
-- **Full Text-Input Shortcuts:** `Ctrl+A`, `Shift`/`Ctrl`/`Home`/`End` selection, `Ctrl+C`/`X`/`V`, `Ctrl+Backspace`/`Delete`, `Ctrl+Z`/`Y`, blinking caret synced to Windows `GetCaretBlinkTime()`.
+- Search Start Menu apps, Microsoft Store/UWP apps, and user folders (`Documents`, `Downloads`, `Desktop`, `Pictures`, `Videos`, `Music`) with typo tolerance, frecency ranking, and Store vs desktop deduplication. Prefix with `img`, `vid`, `audio`, or `media` to narrow to media files.
+- Control DDC/CI monitors (`monitor` or `dell`): brightness, contrast, volume, input source, color presets, and basic window tiling. Factory reset VCP codes are blocked.
+- Evaluate math (`(1280 * 0.75) + 40`), hex/binary, unit conversions, and hex colors (`#60a5fa`) inline.
+- Browse the last 64 clipboard entries (`clip` or `Ctrl+6`). Password-manager and Windows clipboard ignore flags are respected so secrets stay out of history.
+- Look up built-in Windows shortcuts (`language`, `screenshot`, `emoji`, `snap`, `task manager`) instead of duplicating OS features.
+- Press `Tab` on any result for actions: reveal in Explorer, copy path, run as admin, or hold `Enter` for 0.75 s to send a file or broken shortcut to the Recycle Bin.
+- Automatically pauses `Alt+Space` while a fullscreen or borderless game is focused, or for any executable listed in `disabled_apps` (also toggleable from the tray menu or `Ctrl+,`).
 
----
+## Install
 
-## Keyboard Shortcuts
+Download from [GitHub Releases](https://github.com/oddjob23/guz/releases):
 
-| Shortcut | Action |
+- `GuzSetup-vX.Y.Z-x64.exe` installs per-user into `%LocalAppData%\Programs\Guz` (no admin prompt), registers a Start Menu shortcut, and optionally starts with Windows.
+- `guz-vX.Y.Z-win64.zip` is a portable zip: extract anywhere and run `guz.exe`. Static CRT is linked in, so no VC++ redistributable is needed. SHA-256 hashes are in `SHA256SUMS.txt`.
+
+## Shortcuts
+
+| Keys | Action |
 | :--- | :--- |
-| `Alt + Space` | Toggle Guz (configurable in `config.toml`) |
-| `←` / `→` (empty bar) or `Ctrl + 1..7` | Switch category pill (`All`, `Apps`, `Files`, `Calc`, `Monitor`, `Clip`, `System`) |
-| `Tab` | Open / close Action Drawer (or cycle focus in Monitor Control) |
-| `Enter` / `Ctrl + Enter` / `Shift + Enter` | Primary action / Run as Administrator / Secondary action |
-| `Hold Enter` (on Delete action) | Press-and-hold 0.75 s to move file/broken shortcut to Recycle Bin |
-| `Ctrl + C` / `Ctrl + O` | Copy selected text or target path / Reveal in Explorer |
-| `Ctrl + ,` or `guz settings` | Open Guz Settings & Hotkey Guard |
-| `Esc` | Close drawer → clear query → hide overlay |
+| `Alt + Space` | Show or hide Guz |
+| `Left` / `Right` (empty bar) or `Ctrl + 1..7` | Switch category (`All`, `Apps`, `Files`, `Calc`, `Monitor`, `Clip`, `System`) |
+| `Tab` | Open action drawer, or move focus in Monitor Control |
+| `Enter` / `Ctrl + Enter` / `Shift + Enter` | Run / Run as admin / Secondary action |
+| Hold `Enter` (on Delete) | Send file or broken shortcut to Recycle Bin |
+| `Ctrl + C` / `Ctrl + O` | Copy selection or path / Reveal in Explorer |
+| `Ctrl + ,` or `guz settings` | Open settings |
+| `Esc` | Close drawer, clear query, or hide |
 
----
+Standard text editing shortcuts (`Ctrl+A`, `Ctrl+Z`/`Y`, `Ctrl+Backspace`/`Delete`, word selection) work in the input box.
 
-## Installation
+## Configuration
 
-### Option 1: Per-User Installer (Recommended)
-Download `GuzSetup-vX.Y.Z-x64.exe` from GitHub Releases (installs to `%LocalAppData%\Programs\Guz`, no admin UAC required, optional *Start with Windows* checkbox).
-
-### Option 2: Portable ZIP
-Download `guz-vX.Y.Z-win64.zip`, verify its SHA-256 against `SHA256SUMS.txt`, extract, and run `guz.exe`. Links static CRT, so no VC++ Redistributable is required.
-
-### Option 3: Build from Source
-Requires Windows 11 (x64), Rust Edition 2024 (`x86_64-pc-windows-msvc`), and MSVC Build Tools / Windows SDK (`rc.exe`).
-```powershell
-git clone https://github.com/oddjob23/guz.git
-cd guz
-powershell -ExecutionPolicy Bypass -File scripts\perf_report.ps1 -Label local
-powershell -ExecutionPolicy Bypass -File scripts\package_release.ps1
-```
-
-See [`docs/DISTRIBUTION.md`](docs/DISTRIBUTION.md) for code signing (SignPath Foundation / Microsoft Trusted Signing), Microsoft Defender submission, WinGet, and Scoop publishing.
-
----
-
-## Configuration (`%AppData%\guz\config.toml`)
+Config lives at `%AppData%\guz\config.toml`. You only need to include values you want to override:
 
 ```toml
 hotkey = "Alt+Space"
 theme = "System"            # System | Dark | Light
 use_acrylic = false
+remember_window_position = true
 max_results = 8
 pause_in_fullscreen = true
 disabled_apps = ["League of Legends.exe", "cs2.exe", "mstsc.exe"]
 scan_path_bins = false
 
-# File & Media Index controls (~85 bytes/file in packed RAM slabs)
+# File and media indexer
 file_search_max_files = 250000
 file_search_max_ram_mb = 128
 file_search_max_depth = 12
@@ -88,29 +69,28 @@ file_search_exclude_dirs = ["node_modules", ".git", "target", ".venv", "dist", "
 # file_search_roots = ["C:\\Users\\you\\Documents", "D:\\Media"]
 ```
 
----
+## Building from source
 
-## Performance & Footprint Budgets
+Needs Windows 11 (x64), Rust (`x86_64-pc-windows-msvc`), and the Windows SDK (`rc.exe` for the embedded icon and manifest).
 
-Measured on every build via `scripts\perf_report.ps1` and tracked in [`PERF_BUDGETS.md`](PERF_BUDGETS.md):
+```powershell
+git clone https://github.com/oddjob23/guz.git
+cd guz
+cargo build --release
+```
 
-| Metric | Target | Hard Ceiling |
-| :--- | :---: | :---: |
-| Stripped release `guz.exe` | <= 1.1 MB | <= 1.5 MB |
-| Idle resident RAM (trimmed WS) | <= 14 MB WS | <= 20 MB WS |
-| Idle CPU (hidden / settled) | 0.00% | <= 0.05% |
-| Wake (`Alt+Space` → first frame) | <= 12 ms | <= 20 ms |
-| 2,000-item fuzzy query | <= 2.0 ms | <= 5.0 ms |
+To run the local perf check and build a release zip:
 
----
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\perf_report.ps1 -Label local
+powershell -ExecutionPolicy Bypass -File scripts\package_release.ps1
+```
 
-## Security & Privacy
+Performance budgets and history are in [`PERF_BUDGETS.md`](PERF_BUDGETS.md) and [`perf/HISTORY.md`](perf/HISTORY.md). Distribution notes (signing, WinGet, Scoop) are in [`docs/DISTRIBUTION.md`](docs/DISTRIBUTION.md).
 
-- **100% local & offline:** zero network calls, zero telemetry, zero analytics.
-- **No personal paths in binaries:** release builds strip debug directories (`/DEBUG:NONE`) and remap local source/user paths (`--remap-path-prefix`).
-- **OneDrive-safe previews:** skips cloud-only `OFFLINE` / `RECALL_ON_DATA_ACCESS` files so typing never stalls on downloads.
-- **Safe deletion:** Recycle Bin only (`FOF_ALLOWUNDO`), rejects drive/OS/profile roots and wildcards, requires 0.75 s press-and-hold.
-- **Hardware-safe DDC/CI:** never probes/writes factory reset registers or undocumented vendor codes on unknown monitors.
+## Notes
+
+Guz is offline-only, skips cloud-only OneDrive files during preview so typing won't trigger downloads, and only deletes to the Recycle Bin. Release builds strip debug info and remap local build paths.
 
 ## License
 
