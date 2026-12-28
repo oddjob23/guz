@@ -18,7 +18,8 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 
-const ATLAS_SIZE: u32 = 1024;
+const INITIAL_ATLAS_SIZE: u32 = 512;
+const MAX_ATLAS_SIZE: u32 = 1024;
 const ATLAS_PAD: u32 = 1;
 
 /// Pixel coordinates inside the atlas texture.
@@ -66,7 +67,7 @@ impl IconAtlas {
             cursor_x: ATLAS_PAD,
             cursor_y: ATLAS_PAD,
             shelf_h: 0,
-            atlas_size: ATLAS_SIZE,
+            atlas_size: INITIAL_ATLAS_SIZE,
         }
     }
 
@@ -75,6 +76,8 @@ impl IconAtlas {
     }
 
     /// Shelf-packs and uploads a premultiplied BGRA8 icon into the GPU atlas.
+    /// Returns `(Some(rect), evicted)` where `evicted` is `true` only if the 1024x1024 atlas
+    /// wrapped around and cleared older icons.
     pub fn insert_bgra(
         &mut self,
         dc: &ID2D1DeviceContext,
@@ -82,21 +85,28 @@ impl IconAtlas {
         width: u32,
         height: u32,
         premul_bgra: &[u8],
-    ) -> Option<AtlasRect> {
+    ) -> (Option<AtlasRect>, bool) {
         if let Some(&existing) = self.entries.get(key) {
-            return Some(existing);
+            return (Some(existing), false);
         }
         if width == 0 || height == 0 || width > 256 || height > 256 {
-            return None;
+            return (None, false);
         }
-        let pitch = width.checked_mul(4)?;
-        let required = (pitch as usize).checked_mul(height as usize)?;
+        let Some(pitch) = width.checked_mul(4) else {
+            return (None, false);
+        };
+        let Some(required) = (pitch as usize).checked_mul(height as usize) else {
+            return (None, false);
+        };
         if premul_bgra.len() < required {
-            return None;
+            return (None, false);
         }
 
-        self.ensure_bitmap(dc)?;
+        if self.ensure_bitmap(dc).is_none() {
+            return (None, false);
+        }
 
+        let mut evicted = false;
         // Advance to next shelf if needed.
         if self.cursor_x + width + ATLAS_PAD > self.atlas_size {
             self.cursor_x = ATLAS_PAD;
@@ -104,7 +114,33 @@ impl IconAtlas {
             self.shelf_h = 0;
         }
         if self.cursor_y + height + ATLAS_PAD > self.atlas_size {
-            return None;
+            if self.atlas_size < MAX_ATLAS_SIZE {
+                // Promote lazily from 512x512 (1 MB) to 1024x1024 (4 MB), preserving all GPU tiles.
+                let old_bmp = self.bitmap.take();
+                self.atlas_size = MAX_ATLAS_SIZE;
+                if self.ensure_bitmap(dc).is_none() {
+                    self.bitmap = old_bmp;
+                    self.atlas_size = INITIAL_ATLAS_SIZE;
+                    return (None, false);
+                }
+                if let (Some(new_bmp), Some(old_bmp)) = (&self.bitmap, &old_bmp) {
+                    let copied = unsafe { new_bmp.CopyFromBitmap(None, old_bmp, None) }.is_ok();
+                    if !copied {
+                        self.entries.clear();
+                        self.cursor_x = ATLAS_PAD;
+                        self.cursor_y = ATLAS_PAD;
+                        self.shelf_h = 0;
+                        evicted = true;
+                    }
+                }
+            } else {
+                // Evict stale icons and wrap cleanly instead of permanently failing future uploads.
+                self.entries.clear();
+                self.cursor_x = ATLAS_PAD;
+                self.cursor_y = ATLAS_PAD;
+                self.shelf_h = 0;
+                evicted = true;
+            }
         }
 
         let x = self.cursor_x;
@@ -116,11 +152,12 @@ impl IconAtlas {
             bottom: y + height,
         };
 
-        let bitmap = self.bitmap.as_ref()?;
-        unsafe {
-            bitmap
-                .CopyFromMemory(Some(&dst), premul_bgra.as_ptr().cast(), pitch)
-                .ok()?;
+        let Some(bitmap) = self.bitmap.as_ref() else {
+            return (None, evicted);
+        };
+        if unsafe { bitmap.CopyFromMemory(Some(&dst), premul_bgra.as_ptr().cast(), pitch) }.is_err()
+        {
+            return (None, evicted);
         }
 
         self.cursor_x += width + ATLAS_PAD;
@@ -135,7 +172,7 @@ impl IconAtlas {
             h: height as f32,
         };
         self.entries.insert(key.to_owned(), rect);
-        Some(rect)
+        (Some(rect), evicted)
     }
 
     fn ensure_bitmap(&mut self, dc: &ID2D1DeviceContext) -> Option<()> {

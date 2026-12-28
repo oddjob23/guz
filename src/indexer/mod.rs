@@ -9,10 +9,12 @@ pub mod watcher;
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
+use std::fs::{self, File};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::CoTaskMemFree;
@@ -24,106 +26,68 @@ use crate::core::{AppEntry, AppKind, IndexSnapshot, SharedIndex, WM_APP_INDEX_RE
 use self::path_bins::PathScanConfig;
 use self::watcher::{DEFAULT_DEBOUNCE, DirWatcher};
 
+const APPS_CACHE_MAGIC: &[u8; 8] = b"GUZAPP01";
+const APPS_CACHE_VERSION: u32 = 1;
+const MAX_CACHED_APPS: usize = 4_096;
+
 /// Runtime configuration for Guz's background application indexer.
 #[derive(Debug, Clone, Default)]
 pub struct IndexerConfig {
     pub path_bins: PathScanConfig,
 }
 
-struct WakeState {
+struct WorkerControl {
+    running: bool,
     reindex_pending: bool,
     shutdown: bool,
+    generation: u64,
     config: IndexerConfig,
+    handle: Option<JoinHandle<()>>,
 }
 
-/// Manages background app discovery, broken-shortcut recovery, and live Start Menu watching.
+/// Manages instant cold-cached app discovery, exit-on-idle background refresh, and Start Menu watching.
 pub struct Indexer {
     shared: Arc<RwLock<SharedIndex>>,
-    wake: Arc<(Mutex<WakeState>, Condvar)>,
-    worker: Option<JoinHandle<()>>,
+    ctrl: Arc<Mutex<WorkerControl>>,
+    notify_raw: Option<isize>,
     watcher: Option<DirWatcher>,
 }
 
 impl Indexer {
-    /// Creates and starts the background indexing thread and Start Menu watcher.
-    ///
-    /// When `notify_hwnd` is provided, posts `WM_APP_INDEX_READY` after each published snapshot.
+    /// Creates the indexer, immediately seeding from `%LocalAppData%\guz\apps.cache` (< 1 ms)
+    /// when present, and spawns a short-lived background refresh thread that exits when done.
     pub fn new(notify_hwnd: Option<HWND>, config: IndexerConfig) -> Self {
-        let shared = Arc::new(RwLock::new(Arc::new(IndexSnapshot::default())));
-        let wake = Arc::new((
-            Mutex::new(WakeState {
-                reindex_pending: true,
-                shutdown: false,
-                config,
-            }),
-            Condvar::new(),
-        ));
-
+        let initial = load_apps_cache_default().unwrap_or_default();
+        let shared = Arc::new(RwLock::new(Arc::new(initial)));
         let notify_raw = notify_hwnd
             .filter(|h| !h.is_invalid())
             .map(|h| h.0 as isize);
+        let ctrl = Arc::new(Mutex::new(WorkerControl {
+            running: false,
+            reindex_pending: false,
+            shutdown: false,
+            generation: 0,
+            config,
+            handle: None,
+        }));
 
-        let shared_bg = Arc::clone(&shared);
-        let wake_bg = Arc::clone(&wake);
-        let worker = thread::Builder::new()
-            .name("guz-indexer".to_string())
-            .spawn(move || {
-                let mut generation = 0u64;
-                loop {
-                    let config_snap = {
-                        let (lock, cvar) = &*wake_bg;
-                        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        while !state.reindex_pending && !state.shutdown {
-                            state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
-                        }
-                        if state.shutdown {
-                            break;
-                        }
-                        state.reindex_pending = false;
-                        state.config.clone()
-                    };
-
-                    generation = generation.wrapping_add(1);
-                    let snap = Arc::new(run_once(&config_snap, generation));
-                    let entry_count = snap.entries.len();
-
-                    if let Ok(mut guard) = shared_bg.write() {
-                        *guard = snap;
-                    }
-
-                    if let Some(raw) = notify_raw {
-                        unsafe {
-                            let _ = PostMessageW(
-                                Some(HWND(raw as *mut c_void)),
-                                WM_APP_INDEX_READY,
-                                WPARAM(generation as usize),
-                                LPARAM(entry_count as isize),
-                            );
-                        }
-                    }
-                }
-            })
-            .ok();
+        spawn_indexer_if_needed(&shared, &ctrl, notify_raw);
 
         let watch_dirs = lnk::start_menu_dirs();
-        let wake_watch = Arc::clone(&wake);
+        let shared_w = Arc::clone(&shared);
+        let ctrl_w = Arc::clone(&ctrl);
         let watcher = if watch_dirs.is_empty() {
             None
         } else {
             Some(DirWatcher::start(watch_dirs, DEFAULT_DEBOUNCE, move || {
-                let (lock, cvar) = &*wake_watch;
-                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-                if !state.shutdown {
-                    state.reindex_pending = true;
-                    cvar.notify_one();
-                }
+                spawn_indexer_if_needed(&shared_w, &ctrl_w, notify_raw);
             }))
         };
 
         Self {
             shared,
-            wake,
-            worker,
+            ctrl,
+            notify_raw,
             watcher,
         }
     }
@@ -136,41 +100,100 @@ impl Indexer {
             .unwrap_or_else(|e| Arc::clone(&e.into_inner()))
     }
 
-    /// Schedules an asynchronous re-index on the background worker.
+    /// Schedules an asynchronous re-index on an on-demand background worker.
     pub fn trigger_reindex(&self) {
-        let (lock, cvar) = &*self.wake;
-        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if !state.shutdown {
-            state.reindex_pending = true;
-            cvar.notify_one();
-        }
+        spawn_indexer_if_needed(&self.shared, &self.ctrl, self.notify_raw);
     }
 
     /// Updates scan configuration (for example custom directories) and re-indexes.
     pub fn update_config(&self, config: IndexerConfig) {
-        let (lock, cvar) = &*self.wake;
-        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-        state.config = config;
-        if !state.shutdown {
-            state.reindex_pending = true;
-            cvar.notify_one();
+        if let Ok(mut c) = self.ctrl.lock() {
+            c.config = config;
         }
+        spawn_indexer_if_needed(&self.shared, &self.ctrl, self.notify_raw);
     }
 
-    /// Cleanly stops the directory watcher and joins the background indexer thread.
+    /// Cleanly stops the directory watcher and joins any active background indexer thread.
     pub fn shutdown(&mut self) {
         if let Some(mut watcher) = self.watcher.take() {
             watcher.shutdown();
         }
-        {
-            let (lock, cvar) = &*self.wake;
-            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-            state.shutdown = true;
-            cvar.notify_all();
+        let handle = {
+            let mut c = self.ctrl.lock().unwrap_or_else(|e| e.into_inner());
+            c.shutdown = true;
+            c.reindex_pending = false;
+            c.handle.take()
+        };
+        if let Some(h) = handle {
+            let _ = h.join();
         }
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+    }
+}
+
+fn spawn_indexer_if_needed(
+    shared: &Arc<RwLock<SharedIndex>>,
+    ctrl: &Arc<Mutex<WorkerControl>>,
+    notify_raw: Option<isize>,
+) {
+    let mut c = ctrl.lock().unwrap_or_else(|e| e.into_inner());
+    if c.shutdown {
+        return;
+    }
+    if c.running {
+        c.reindex_pending = true;
+        return;
+    }
+    // Reap any previously finished exit-on-idle worker handle.
+    if let Some(prev) = c.handle.take() {
+        let _ = prev.join();
+    }
+    c.running = true;
+    c.reindex_pending = false;
+
+    let shared_bg = Arc::clone(shared);
+    let ctrl_bg = Arc::clone(ctrl);
+    c.handle = thread::Builder::new()
+        .name("guz-indexer".to_string())
+        .spawn(move || loop {
+            let (cfg, generation) = {
+                let mut state = ctrl_bg.lock().unwrap_or_else(|e| e.into_inner());
+                if state.shutdown {
+                    state.running = false;
+                    return;
+                }
+                state.generation = state.generation.wrapping_add(1);
+                (state.config.clone(), state.generation)
+            };
+
+            let snap = run_once(&cfg, generation);
+            let _ = save_apps_cache_default(&snap);
+            let entry_count = snap.entries.len();
+
+            if let Ok(mut guard) = shared_bg.write() {
+                *guard = Arc::new(snap);
+            }
+
+            if let Some(raw) = notify_raw {
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(raw as *mut c_void)),
+                        WM_APP_INDEX_READY,
+                        WPARAM(generation as usize),
+                        LPARAM(entry_count as isize),
+                    );
+                }
+            }
+
+            let mut state = ctrl_bg.lock().unwrap_or_else(|e| e.into_inner());
+            if state.shutdown || !state.reindex_pending {
+                state.running = false;
+                return;
+            }
+            state.reindex_pending = false;
+        })
+        .ok();
+    if c.handle.is_none() {
+        c.running = false;
     }
 }
 
@@ -184,8 +207,24 @@ impl Drop for Indexer {
 pub fn run_once(config: &IndexerConfig, generation: u64) -> IndexSnapshot {
     let mut broken_shortcuts = 0usize;
     let lnk_entries = lnk::scan_start_menu(&mut broken_shortcuts);
+
+    let mut seen_names = HashSet::with_capacity(lnk_entries.len());
+    let mut seen_targets = HashSet::with_capacity(lnk_entries.len());
+    for e in &lnk_entries {
+        if e.kind != AppKind::BrokenShortcut {
+            let ck = compact_name_key(&e.search_key);
+            if !ck.is_empty() {
+                seen_names.insert(ck);
+            }
+            let t = e.target.trim().to_ascii_lowercase();
+            if !t.is_empty() {
+                seen_targets.insert(t);
+            }
+        }
+    }
+
     let app_path_entries = app_paths::scan_app_paths();
-    let apps_folder_entries = apps_folder::scan_apps_folder();
+    let apps_folder_entries = apps_folder::scan_apps_folder_filtered(&seen_names, &seen_targets);
     let path_bin_entries = path_bins::scan_path_bins(&config.path_bins);
 
     merge_and_dedup(
@@ -251,15 +290,17 @@ fn merge_and_dedup(
             if !target_key.is_empty() && !seen_targets.insert(target_key) {
                 continue;
             }
-            if entry.kind != AppKind::Executable && !seen_names.insert(compact_name.clone()) {
-                continue;
-            }
-            // Also avoid duplicating an executable whose name already exists as a primary app.
-            if entry.kind == AppKind::Executable && seen_names.contains(&compact_name) {
-                continue;
-            }
-            if entry.kind == AppKind::Executable {
-                seen_names.insert(compact_name);
+            if !compact_name.is_empty() {
+                if entry.kind != AppKind::Executable && !seen_names.insert(compact_name.clone()) {
+                    continue;
+                }
+                // Also avoid duplicating an executable whose name already exists as a primary app.
+                if entry.kind == AppKind::Executable && seen_names.contains(&compact_name) {
+                    continue;
+                }
+                if entry.kind == AppKind::Executable {
+                    seen_names.insert(compact_name);
+                }
             }
             entries.push(entry);
         }
@@ -274,10 +315,10 @@ fn merge_and_dedup(
     }
 }
 
-fn compact_name_key(s: &str) -> String {
+pub(crate) fn compact_name_key(s: &str) -> String {
     s.chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .map(|c| c.to_ascii_lowercase())
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
         .collect()
 }
 
@@ -500,6 +541,169 @@ pub(crate) fn guz_data_dir() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("guz"))
 }
 
+fn apps_cache_path() -> Option<PathBuf> {
+    guz_data_dir().map(|d| d.join("apps.cache"))
+}
+
+fn load_apps_cache_default() -> Option<IndexSnapshot> {
+    let path = apps_cache_path()?;
+    let mut file = File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    decode_apps_cache(&bytes)
+}
+
+fn save_apps_cache_default(snap: &IndexSnapshot) -> std::io::Result<()> {
+    let Some(path) = apps_cache_path() else {
+        return Ok(());
+    };
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("cache.tmp");
+    {
+        let file = File::create(&tmp)?;
+        let mut w = BufWriter::with_capacity(32 * 1024, file);
+        encode_apps_cache(snap, &mut w)?;
+        w.flush()?;
+    }
+    if fs::rename(&tmp, &path).is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    Ok(())
+}
+
+fn write_str_field<W: Write>(w: &mut W, s: &str) -> std::io::Result<()> {
+    let mut len = s.len().min(u16::MAX as usize);
+    while len > 0 && !s.is_char_boundary(len) {
+        len -= 1;
+    }
+    w.write_all(&(len as u16).to_le_bytes())?;
+    w.write_all(&s.as_bytes()[..len])
+}
+
+fn write_opt_str<W: Write>(w: &mut W, s: Option<&str>) -> std::io::Result<()> {
+    match s {
+        Some(v) if !v.is_empty() => write_str_field(w, v),
+        _ => w.write_all(&0u16.to_le_bytes()),
+    }
+}
+
+fn read_str_field(bytes: &[u8], pos: &mut usize) -> Option<String> {
+    if *pos + 2 > bytes.len() {
+        return None;
+    }
+    let len = u16::from_le_bytes(bytes[*pos..*pos + 2].try_into().ok()?) as usize;
+    *pos += 2;
+    if *pos + len > bytes.len() {
+        return None;
+    }
+    let s = std::str::from_utf8(&bytes[*pos..*pos + len]).ok()?.to_string();
+    *pos += len;
+    Some(s)
+}
+
+fn read_opt_str(bytes: &[u8], pos: &mut usize) -> Option<Option<String>> {
+    let s = read_str_field(bytes, pos)?;
+    Some((!s.is_empty()).then_some(s))
+}
+
+fn encode_apps_cache<W: Write>(snap: &IndexSnapshot, w: &mut W) -> std::io::Result<()> {
+    let count = snap.entries.len().min(MAX_CACHED_APPS) as u32;
+    w.write_all(APPS_CACHE_MAGIC)?;
+    w.write_all(&APPS_CACHE_VERSION.to_le_bytes())?;
+    w.write_all(&count.to_le_bytes())?;
+    w.write_all(&(snap.broken_shortcuts as u32).to_le_bytes())?;
+    for e in snap.entries.iter().take(count as usize) {
+        let kind_u8: u8 = match e.kind {
+            AppKind::Win32 => 0,
+            AppKind::Uwp => 1,
+            AppKind::AppPath => 2,
+            AppKind::Executable => 3,
+            AppKind::BrokenShortcut => 4,
+        };
+        let mod_secs = e
+            .modified
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        w.write_all(&[kind_u8])?;
+        w.write_all(&mod_secs.to_le_bytes())?;
+        write_str_field(w, &e.id)?;
+        write_str_field(w, &e.name)?;
+        write_str_field(w, &e.subtitle)?;
+        write_str_field(w, &e.target)?;
+        write_opt_str(w, e.args.as_deref())?;
+        write_opt_str(w, e.working_dir.as_deref())?;
+        write_opt_str(w, e.aumid.as_deref())?;
+        write_opt_str(w, e.icon_path.as_deref())?;
+    }
+    Ok(())
+}
+
+fn decode_apps_cache(bytes: &[u8]) -> Option<IndexSnapshot> {
+    if bytes.len() < 20 || &bytes[0..8] != APPS_CACHE_MAGIC {
+        return None;
+    }
+    let ver = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
+    if ver != APPS_CACHE_VERSION {
+        return None;
+    }
+    let count = u32::from_le_bytes(bytes[12..16].try_into().ok()?) as usize;
+    let broken_shortcuts = u32::from_le_bytes(bytes[16..20].try_into().ok()?) as usize;
+    if count > MAX_CACHED_APPS {
+        return None;
+    }
+    let mut pos = 20usize;
+    let mut entries = Vec::with_capacity(count);
+    for _ in 0..count {
+        if pos + 9 > bytes.len() {
+            return None;
+        }
+        let kind = match bytes[pos] {
+            0 => AppKind::Win32,
+            1 => AppKind::Uwp,
+            2 => AppKind::AppPath,
+            3 => AppKind::Executable,
+            4 => AppKind::BrokenShortcut,
+            _ => return None,
+        };
+        let mod_secs = u64::from_le_bytes(bytes[pos + 1..pos + 9].try_into().ok()?);
+        pos += 9;
+        let modified = (mod_secs > 0).then(|| UNIX_EPOCH + Duration::from_secs(mod_secs));
+        let id = read_str_field(bytes, &mut pos)?;
+        let name = read_str_field(bytes, &mut pos)?;
+        let subtitle = read_str_field(bytes, &mut pos)?;
+        let target = read_str_field(bytes, &mut pos)?;
+        let args = read_opt_str(bytes, &mut pos)?;
+        let working_dir = read_opt_str(bytes, &mut pos)?;
+        let aumid = read_opt_str(bytes, &mut pos)?;
+        let icon_path = read_opt_str(bytes, &mut pos)?;
+        entries.push(build_app_entry(
+            id,
+            name,
+            subtitle,
+            target,
+            args,
+            working_dir,
+            aumid,
+            icon_path,
+            kind,
+            modified,
+        ));
+    }
+    if pos != bytes.len() {
+        return None;
+    }
+    Some(IndexSnapshot {
+        entries,
+        broken_shortcuts,
+        // Keep generation = 0 so callers know the background live refresh has not finished yet,
+        // while still making all cached apps searchable in < 1 ms on cold launch.
+        generation: 0,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -581,5 +785,21 @@ mod tests {
     fn synthetic_index_count() {
         let snap = build_synthetic_index(2_000);
         assert_eq!(snap.entries.len(), 2_000);
+    }
+
+    #[test]
+    fn apps_cache_roundtrip_and_corruption() {
+        let snap = build_synthetic_index(12);
+        let mut buf = Vec::new();
+        encode_apps_cache(&snap, &mut buf).expect("encode");
+        let decoded = decode_apps_cache(&buf).expect("decode");
+        assert_eq!(decoded.entries.len(), 12);
+        assert_eq!(decoded.entries[0].name, snap.entries[0].name);
+        assert_eq!(decoded.entries[0].acronym, snap.entries[0].acronym);
+        assert_eq!(decoded.generation, 0);
+
+        let mut bad = buf.clone();
+        bad[0] = b'X';
+        assert!(decode_apps_cache(&bad).is_none());
     }
 }

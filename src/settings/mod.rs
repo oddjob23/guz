@@ -76,6 +76,7 @@ pub struct AppConfig {
     pub pause_in_fullscreen: bool,
     pub disabled_apps: Vec<String>,
     pub custom_exe_dirs: Vec<String>,
+    #[serde(default = "default_file_search_roots")]
     pub file_search_roots: Vec<String>,
     pub file_search_exclude_dirs: Vec<String>,
     pub file_search_max_files: usize,
@@ -342,20 +343,18 @@ fn resolve_known_folder(folder_id: &windows::core::GUID) -> Option<String> {
 }
 
 /// Load `config.toml`, returning clean defaults when missing or partially populated.
+/// Resolves Windows Known Folders lazily only when `file_search_roots` is not specified.
 pub fn load_config() -> AppConfig {
     let path = config_path();
-    let Ok(text) = fs::read_to_string(&path) else {
-        return AppConfig::default();
-    };
-    let mut cfg: AppConfig = toml::from_str(&text).unwrap_or_default();
+    let mut cfg: AppConfig = fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| toml::from_str(&text).ok())
+        .unwrap_or_default();
     if cfg.max_results == 0 {
         cfg.max_results = 8;
     }
     if cfg.hotkey.trim().is_empty() {
         cfg.hotkey = "Alt+Space".to_string();
-    }
-    if cfg.file_search_roots.is_empty() {
-        cfg.file_search_roots = default_file_search_roots();
     }
     cfg.file_search_max_files = cfg.file_search_max_files.clamp(1_000, 3_000_000);
     cfg.file_search_max_ram_mb = cfg.file_search_max_ram_mb.clamp(4, 1024);

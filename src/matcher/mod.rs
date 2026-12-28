@@ -91,11 +91,16 @@ impl FuzzyMatcher {
 
         self.scored.clear();
         let now_s = now_epoch_s();
+        let has_frecency = !frecency.is_empty();
         let q = self.query_lower.as_str();
 
         if q.is_empty() {
             for (idx, entry) in index.entries.iter().enumerate() {
-                let f_boost = frecency.boost_at(&entry.id, now_s) as i32;
+                let f_boost = if has_frecency {
+                    frecency.boost_at(&entry.id, now_s) as i32
+                } else {
+                    0
+                };
                 let k_bonus = kind_bonus(entry);
                 self.scored.push((f_boost + k_bonus, idx));
             }
@@ -134,7 +139,11 @@ impl FuzzyMatcher {
                     (None, false) => continue,
                 };
 
-                let f_boost = frecency.boost_at(&entry.id, now_s) as i32;
+                let f_boost = if has_frecency {
+                    frecency.boost_at(&entry.id, now_s) as i32
+                } else {
+                    0
+                };
                 let k_bonus = kind_bonus(entry);
                 self.scored
                     .push((base_score + bonus + f_boost + k_bonus, idx));

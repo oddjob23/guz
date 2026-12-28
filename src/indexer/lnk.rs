@@ -109,36 +109,252 @@ pub fn is_zero_fill_slice(bytes: &[u8]) -> bool {
     bytes.is_empty() || bytes.iter().all(|&b| b == 0)
 }
 
-/// Checks whether a `.lnk` file on disk is empty (`0` bytes) or all `0x00` bytes.
-pub fn is_zero_filled_or_empty(path: &Path) -> io::Result<bool> {
+/// Reads up to 4 KB of a `.lnk` file once to detect zero-fill corruption AND enable direct parsing.
+enum RawLnkRead {
+    ZeroFilled,
+    Bytes { buf: [u8; 4096], len: usize, truncated: bool },
+}
+
+fn read_lnk_prefix(path: &Path) -> io::Result<RawLnkRead> {
     let mut file = File::open(path)?;
-    let len = file.metadata()?.len();
-    if len == 0 {
-        return Ok(true);
+    let file_len = file.metadata()?.len();
+    if file_len == 0 {
+        return Ok(RawLnkRead::ZeroFilled);
     }
 
     let mut buf = [0u8; 4096];
-    let mut checked = 0usize;
-    while checked < MAX_CORRUPTION_CHECK_BYTES {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        if buf[..n].iter().any(|&b| b != 0) {
-            return Ok(false);
-        }
-        checked += n;
+    let n = file.read(&mut buf)?;
+    if n == 0 {
+        return Ok(RawLnkRead::ZeroFilled);
+    }
+    if buf[..n].iter().any(|&b| b != 0) {
+        return Ok(RawLnkRead::Bytes {
+            buf,
+            len: n,
+            truncated: file_len > n as u64,
+        });
     }
 
-    // Reached EOF (or max cap) seeing exclusively 0x00 bytes.
-    Ok(true)
+    // First 4 KB was all zero; verify remaining bytes up to cap.
+    let mut checked = n;
+    let mut extra = [0u8; 4096];
+    while checked < MAX_CORRUPTION_CHECK_BYTES {
+        let m = file.read(&mut extra)?;
+        if m == 0 {
+            break;
+        }
+        if extra[..m].iter().any(|&b| b != 0) {
+            return Ok(RawLnkRead::Bytes {
+                buf,
+                len: n,
+                truncated: true,
+            });
+        }
+        checked += m;
+    }
+    Ok(RawLnkRead::ZeroFilled)
 }
 
-/// Resolves a `.lnk` file via `IShellLinkW` + `IPersistFile`.
-///
-/// Pre-checks the raw bytes first so zero-filled NTFS shortcuts are immediately
-/// flagged as `ShortcutStatus::CorruptedZeroFill` without stalling or failing
-/// inside Shell COM.
+/// Fast direct parser for standard MS-SHLLINK local-target `.lnk` files (<= 4 KB).
+/// Eliminates double file opens and Shell COM overhead for ~90% of desktop shortcuts;
+/// returns `None` for MSI/Darwin, network, or exotic shortcuts so COM fallback handles them.
+fn try_parse_lnk_fast(data: &[u8]) -> Option<ResolvedShortcut> {
+    const SHLLINK_CLSID: [u8; 16] = [
+        0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
+    ];
+    if data.len() < 0x4C {
+        return None;
+    }
+    let header_size = u32::from_le_bytes(data[0..4].try_into().ok()?);
+    if header_size != 0x4C || data[4..20] != SHLLINK_CLSID {
+        return None;
+    }
+    let flags = u32::from_le_bytes(data[20..24].try_into().ok()?);
+    const HAS_IDLIST: u32 = 1 << 0;
+    const HAS_LINK_INFO: u32 = 1 << 1;
+    const HAS_NAME: u32 = 1 << 2;
+    const HAS_REL_PATH: u32 = 1 << 3;
+    const HAS_WORKING_DIR: u32 = 1 << 4;
+    const HAS_ARGS: u32 = 1 << 5;
+    const HAS_ICON: u32 = 1 << 6;
+    const IS_UNICODE: u32 = 1 << 7;
+    const HAS_EXP_STRING: u32 = 1 << 9;
+    const HAS_DARWIN_ID: u32 = 1 << 12;
+    const HAS_EXP_ICON: u32 = 1 << 14;
+    const PREFER_ENV_PATH: u32 = 1 << 25;
+
+    // Defer advertised MSI/Darwin, environment-block, or non-LinkInfo links to COM IShellLinkW.
+    if (flags & (HAS_EXP_STRING | HAS_DARWIN_ID | HAS_EXP_ICON | PREFER_ENV_PATH)) != 0
+        || (flags & HAS_LINK_INFO) == 0
+    {
+        return None;
+    }
+
+    let mut pos = 0x4Cusize;
+    if (flags & HAS_IDLIST) != 0 {
+        if pos + 2 > data.len() {
+            return None;
+        }
+        let idlist_size = u16::from_le_bytes(data[pos..pos + 2].try_into().ok()?) as usize;
+        pos = pos.checked_add(2 + idlist_size)?;
+    }
+
+    // Parse LinkInfo for LocalBasePath (Unicode preferred, else ASCII).
+    if pos + 28 > data.len() {
+        return None;
+    }
+    let li_start = pos;
+    let li_size = u32::from_le_bytes(data[pos..pos + 4].try_into().ok()?) as usize;
+    let li_hdr_size = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().ok()?) as usize;
+    let li_flags = u32::from_le_bytes(data[pos + 8..pos + 12].try_into().ok()?);
+    if li_size < 28 || li_start + li_size > data.len() || (li_flags & 0x01) == 0 {
+        return None;
+    }
+
+    let li_slice = &data[li_start..li_start + li_size];
+    let local_base = if li_hdr_size >= 0x24 && li_slice.len() >= 36 {
+        let u_off = u32::from_le_bytes(li_slice[28..32].try_into().ok()?) as usize;
+        let u_suffix_off = u32::from_le_bytes(li_slice[32..36].try_into().ok()?) as usize;
+        if u_off < li_hdr_size {
+            return None;
+        }
+        let base = read_utf16_z_slice(li_slice, u_off)?;
+        let suffix = if u_suffix_off >= li_hdr_size {
+            read_utf16_z_slice(li_slice, u_suffix_off)?
+        } else {
+            String::new()
+        };
+        if suffix.is_empty() { base } else { format!("{base}{suffix}") }
+    } else {
+        let a_off = u32::from_le_bytes(li_slice[16..20].try_into().ok()?) as usize;
+        let s_off = u32::from_le_bytes(li_slice[24..28].try_into().ok()?) as usize;
+        if a_off < li_hdr_size {
+            return None;
+        }
+        let base = read_ascii_z_slice(li_slice, a_off)?;
+        let suffix = if s_off >= li_hdr_size {
+            read_ascii_z_slice(li_slice, s_off)?
+        } else {
+            String::new()
+        };
+        if suffix.is_empty() { base } else { format!("{base}{suffix}") }
+    };
+
+    let target = clean_target_path(&expand_env_vars(&local_base));
+    if target.is_empty() || !is_local_drive_path(&target) {
+        return None;
+    }
+    pos = li_start + li_size;
+
+    // Parse optional StringData strictly (any truncation falls back cleanly to COM).
+    let is_unicode = (flags & IS_UNICODE) != 0;
+    let mut description = None;
+    let mut working_dir = None;
+    let mut args = None;
+    let mut icon_path = None;
+
+    if is_unicode {
+        if (flags & HAS_NAME) != 0 {
+            let s = read_counted_utf16(data, &mut pos)?;
+            if !s.is_empty() {
+                description = Some(s);
+            }
+        }
+        if (flags & HAS_REL_PATH) != 0 {
+            let _ = read_counted_utf16(data, &mut pos)?;
+        }
+        if (flags & HAS_WORKING_DIR) != 0 {
+            let s = expand_env_vars(&read_counted_utf16(data, &mut pos)?);
+            if !s.is_empty() {
+                working_dir = Some(s);
+            }
+        }
+        if (flags & HAS_ARGS) != 0 {
+            let s = read_counted_utf16(data, &mut pos)?;
+            if !s.is_empty() {
+                args = Some(s);
+            }
+        }
+        if (flags & HAS_ICON) != 0 {
+            let s = clean_target_path(&expand_env_vars(&read_counted_utf16(data, &mut pos)?));
+            if !s.is_empty() && Path::new(&s).is_file() {
+                icon_path = Some(s);
+            }
+        }
+    } else if (flags & (HAS_NAME | HAS_WORKING_DIR | HAS_ARGS | HAS_ICON)) != 0 {
+        return None;
+    }
+
+    Some(ResolvedShortcut {
+        target,
+        args,
+        working_dir,
+        icon_path,
+        description,
+    })
+}
+
+fn read_ascii_z_slice(slice: &[u8], offset: usize) -> Option<String> {
+    if offset >= slice.len() {
+        return None;
+    }
+    let tail = &slice[offset..];
+    let end = tail.iter().position(|&b| b == 0)?;
+    let raw = &tail[..end];
+    if !raw.is_ascii() {
+        return None;
+    }
+    std::str::from_utf8(raw).ok().map(str::to_string)
+}
+
+fn read_utf16_z_slice(slice: &[u8], offset: usize) -> Option<String> {
+    if offset >= slice.len() {
+        return None;
+    }
+    let mut units = Vec::new();
+    let mut p = offset;
+    let mut found_nul = false;
+    while p + 1 < slice.len() {
+        let u = u16::from_le_bytes([slice[p], slice[p + 1]]);
+        if u == 0 {
+            found_nul = true;
+            break;
+        }
+        units.push(u);
+        p += 2;
+    }
+    if !found_nul {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&units))
+}
+
+fn read_counted_utf16(data: &[u8], pos: &mut usize) -> Option<String> {
+    if *pos + 2 > data.len() {
+        return None;
+    }
+    let count = u16::from_le_bytes(data[*pos..*pos + 2].try_into().ok()?) as usize;
+    let byte_len = count.checked_mul(2)?;
+    let start = (*pos).checked_add(2)?;
+    let end = start.checked_add(byte_len)?;
+    if end > data.len() {
+        return None;
+    }
+    let mut units = Vec::with_capacity(count);
+    for chunk in data[start..end].chunks_exact(2) {
+        units.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+    }
+    *pos = end;
+    Some(String::from_utf16_lossy(&units).trim().to_string())
+}
+
+/// Checks whether a `.lnk` file on disk is empty (`0` bytes) or all `0x00` bytes.
+pub fn is_zero_filled_or_empty(path: &Path) -> io::Result<bool> {
+    Ok(matches!(read_lnk_prefix(path)?, RawLnkRead::ZeroFilled))
+}
+
+/// Resolves a `.lnk` file using the direct 4 KB MS-SHLLINK fast parser with fallback to `IShellLinkW`.
 pub fn resolve_lnk(path: &Path) -> ShortcutStatus {
     resolve_lnk_with(path, None)
 }
@@ -155,9 +371,18 @@ fn resolve_lnk_with(
         return ShortcutStatus::Ignored;
     }
 
-    match is_zero_filled_or_empty(path) {
-        Ok(true) => return ShortcutStatus::CorruptedZeroFill,
-        Ok(false) => {}
+    match read_lnk_prefix(path) {
+        Ok(RawLnkRead::ZeroFilled) => return ShortcutStatus::CorruptedZeroFill,
+        Ok(RawLnkRead::Bytes { buf, len, truncated }) => {
+            if !truncated
+                && let Some(rs) = try_parse_lnk_fast(&buf[..len])
+            {
+                if is_noise_target(&rs.target) {
+                    return ShortcutStatus::Ignored;
+                }
+                return ShortcutStatus::Valid(rs);
+            }
+        }
         Err(_) => return ShortcutStatus::Failed,
     }
 
@@ -443,5 +668,35 @@ mod tests {
         assert!(!is_noise_shortcut("Brave"));
         assert!(!is_noise_shortcut("Windows Terminal"));
         assert!(!is_noise_shortcut("Helpdesk Client"));
+    }
+
+    #[test]
+    fn fast_lnk_parser_reads_standard_local_target() {
+        let mut raw = vec![0u8; 0x4C];
+        raw[0..4].copy_from_slice(&0x4Cu32.to_le_bytes());
+        raw[4..20].copy_from_slice(&[
+            0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
+        ]);
+        // HasLinkInfo | IsUnicode
+        raw[20..24].copy_from_slice(&((1u32 << 1) | (1u32 << 7)).to_le_bytes());
+
+        let path_bytes = b"C:\\Windows\\notepad.exe\0";
+        let suffix_bytes = b"\0";
+        let li_hdr = 0x1Cu32;
+        let li_size = li_hdr + path_bytes.len() as u32 + suffix_bytes.len() as u32;
+        let mut li = vec![0u8; li_size as usize];
+        li[0..4].copy_from_slice(&li_size.to_le_bytes());
+        li[4..8].copy_from_slice(&li_hdr.to_le_bytes());
+        li[8..12].copy_from_slice(&1u32.to_le_bytes()); // VolumeIDAndLocalBasePath
+        li[16..20].copy_from_slice(&li_hdr.to_le_bytes());
+        let suffix_off = li_hdr + path_bytes.len() as u32;
+        li[24..28].copy_from_slice(&suffix_off.to_le_bytes());
+        li[li_hdr as usize..suffix_off as usize].copy_from_slice(path_bytes);
+        li[suffix_off as usize] = 0;
+        raw.extend_from_slice(&li);
+
+        let parsed = try_parse_lnk_fast(&raw).expect("fast parse");
+        assert_eq!(parsed.target, "C:\\Windows\\notepad.exe");
     }
 }

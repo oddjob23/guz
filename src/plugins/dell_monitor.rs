@@ -283,6 +283,7 @@ impl DellMonitorPlugin {
         let probe_only = self.probe_only;
         *slot = thread::Builder::new()
             .name("guz-ddc-worker".to_string())
+            .stack_size(256 * 1024)
             .spawn(move || {
                 ddc_worker_loop(
                     profiles,

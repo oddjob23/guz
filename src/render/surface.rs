@@ -6,9 +6,10 @@
 #![allow(dead_code)]
 
 use crate::core::{Color, ThemeTokens};
+use core::cell::Cell;
 use core::mem::ManuallyDrop;
 use windows::Foundation::Numerics::{Matrix3x2, Vector2};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, HWND};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, HWND, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
     D2D1_FIGURE_END_CLOSED, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
@@ -101,7 +102,9 @@ pub struct D2DSurface {
     _dxgi_device: IDXGIDevice,
     _d3d_device: ID3D11Device,
     latency_event: HANDLE,
+    has_latency_token: Cell<bool>,
     cached_border_h: f32,
+    last_visual_transform: Cell<Option<(f32, f32, f32, f32, f32)>>,
     width_px: u32,
     height_px: u32,
     dpi_scale: f32,
@@ -234,7 +237,9 @@ impl D2DSurface {
             _dxgi_device: dxgi_device,
             _d3d_device: d3d_device,
             latency_event,
+            has_latency_token: Cell::new(false),
             cached_border_h: initial_h_dp,
+            last_visual_transform: Cell::new(None),
             width_px: w,
             height_px: h,
             dpi_scale: scale,
@@ -289,6 +294,7 @@ impl D2DSurface {
             self.target_bitmap = Some(bitmap);
             self.width_px = w;
             self.height_px = target_h;
+            self.has_latency_token.set(false);
         } else {
             unsafe {
                 self.dc.SetDpi(dpi, dpi);
@@ -323,6 +329,19 @@ impl D2DSurface {
             1.0
         };
 
+        let next = (s, y_px, op, center_x_px, center_y_px);
+        if let Some(prev) = self.last_visual_transform.get() {
+            if (prev.0 - next.0).abs() < 1e-4
+                && (prev.1 - next.1).abs() < 0.05
+                && (prev.2 - next.2).abs() < 1e-4
+                && (prev.3 - next.3).abs() < 0.1
+                && (prev.4 - next.4).abs() < 0.1
+            {
+                return;
+            }
+        }
+        self.last_visual_transform.set(Some(next));
+
         unsafe {
             let _ = self.scale_transform.SetCenterX2(center_x_px);
             let _ = self.scale_transform.SetCenterY2(center_y_px);
@@ -353,6 +372,7 @@ impl D2DSurface {
         unsafe {
             self.dc.EndDraw(None, None)?;
             self.swap_chain.Present(sync_interval, DXGI_PRESENT(0)).ok()?;
+            self.has_latency_token.set(false);
             self.dcomp_device.Commit()?;
         }
         Ok(())
@@ -360,10 +380,12 @@ impl D2DSurface {
 
     #[inline]
     pub fn wait_for_frame_latency(&self, timeout_ms: u32) {
-        if !self.latency_event.is_invalid() {
-            unsafe {
-                let _ = WaitForSingleObject(self.latency_event, timeout_ms);
-            }
+        if self.has_latency_token.get() || self.latency_event.is_invalid() {
+            return;
+        }
+        let res = unsafe { WaitForSingleObject(self.latency_event, timeout_ms) };
+        if res == WAIT_OBJECT_0 {
+            self.has_latency_token.set(true);
         }
     }
 

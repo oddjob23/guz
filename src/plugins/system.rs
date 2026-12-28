@@ -620,12 +620,14 @@ const STATIC_COMMANDS: &[StaticSystemCmd] = &[
 
 pub struct SystemPlugin {
     pending_confirm: Mutex<Option<(&'static str, Instant)>>,
+    proc_cache: Mutex<Option<(Instant, Vec<ProcEntry>)>>,
 }
 
 impl SystemPlugin {
     pub fn new() -> Self {
         Self {
             pending_confirm: Mutex::new(None),
+            proc_cache: Mutex::new(None),
         }
     }
 
@@ -674,7 +676,13 @@ impl LauncherPlugin for SystemPlugin {
         // Live process killer: `kill` or `kill <name>`.
         if lower == "kill" || lower.starts_with("kill ") {
             let filter = lower.strip_prefix("kill").unwrap_or("").trim();
-            query_processes(self.id(), filter, ctx.max_results.max(8), out);
+            query_processes_cached(
+                self.id(),
+                filter,
+                ctx.max_results.max(8),
+                &self.proc_cache,
+                out,
+            );
             return;
         }
 
@@ -815,6 +823,9 @@ impl LauncherPlugin for SystemPlugin {
             let expected_exe = parts.next().unwrap_or("");
             if !matches!(action, ActionKind::Primary | ActionKind::KillProcess) {
                 return ExecOutcome::KeepOpen { toast: None };
+            }
+            if let Ok(mut guard) = self.proc_cache.lock() {
+                *guard = None;
             }
             return match kill_process_verified(pid, expected_exe) {
                 Ok(msg) => ExecOutcome::KeepOpen { toast: Some(msg) },
@@ -1052,15 +1063,45 @@ fn within_one_edit(a: &[u8], b: &[u8]) -> bool {
 
 // Process enumerator & killer (`kill <name>`)
 
+#[derive(Clone)]
 struct ProcEntry {
     pid: u32,
     exe: String,
     ram_bytes: u64,
 }
 
-fn query_processes(plugin_id: &'static str, filter: &str, limit: usize, out: &mut Vec<ResultItem>) {
+const PROC_CACHE_TTL: Duration = Duration::from_millis(500);
+
+fn query_processes_cached(
+    plugin_id: &'static str,
+    filter: &str,
+    limit: usize,
+    cache: &Mutex<Option<(Instant, Vec<ProcEntry>)>>,
+    out: &mut Vec<ResultItem>,
+) {
     let self_pid = unsafe { GetCurrentProcessId() };
-    let mut procs = enumerate_processes(self_pid, filter);
+    let all_procs: Vec<ProcEntry> = {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let fresh = guard
+            .as_ref()
+            .is_some_and(|(at, _)| at.elapsed() < PROC_CACHE_TTL);
+        if !fresh {
+            *guard = Some((Instant::now(), enumerate_processes(self_pid, "")));
+        }
+        guard
+            .as_ref()
+            .map(|(_, list)| list.clone())
+            .unwrap_or_default()
+    };
+
+    let mut procs: Vec<ProcEntry> = if filter.is_empty() {
+        all_procs
+    } else {
+        all_procs
+            .into_iter()
+            .filter(|p| p.exe.to_ascii_lowercase().contains(filter))
+            .collect()
+    };
     procs.sort_by(|a, b| b.ram_bytes.cmp(&a.ram_bytes));
     procs.truncate(limit);
 

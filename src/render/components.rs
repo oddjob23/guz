@@ -76,10 +76,9 @@ pub fn compute_category_pill_rect(
 ) -> (f32, f32) {
     let mut x = OUTER_PAD + 2.0;
     let max_r = width_dp - OUTER_PAD;
-    for cat in Category::PILLS {
-        let tw = formats.measure_text_width(cat.label(), &formats.badge);
-        let pill_w = (tw + 26.0).max(46.0);
-        if cat == target {
+    for (i, cat) in Category::PILLS.iter().enumerate() {
+        let pill_w = formats.pill_widths[i];
+        if *cat == target {
             return (x, pill_w);
         }
         x += pill_w + 8.0;
@@ -87,7 +86,7 @@ pub fn compute_category_pill_rect(
             break;
         }
     }
-    (OUTER_PAD + 2.0, 46.0)
+    (OUTER_PAD + 2.0, formats.pill_widths[0])
 }
 
 /// Computes list origin Y (relative to card top) for the current mode.
@@ -390,9 +389,9 @@ pub fn draw_category_strip(
     });
     let inactive_bd = to_d2d_color(tokens.keycap_border);
 
-    for cat in Category::PILLS {
-        let tw = formats.measure_text_width(cat.label(), &formats.badge);
-        let pill_w = (tw + 26.0).max(46.0);
+    for (i, cat) in Category::PILLS.iter().enumerate() {
+        let cat = *cat;
+        let pill_w = formats.pill_widths[i];
         if x + pill_w > max_r {
             break;
         }

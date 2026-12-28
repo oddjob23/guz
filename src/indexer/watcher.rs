@@ -150,6 +150,7 @@ impl DirWatcher {
 
         let handle = thread::Builder::new()
             .name("guz-dir-watcher".to_string())
+            .stack_size(256 * 1024)
             .spawn(move || {
                 let stop = HANDLE(stop_raw as *mut c_void);
                 run_watcher(dirs, stop, debounce, on_change);

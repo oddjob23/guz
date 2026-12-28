@@ -69,6 +69,9 @@ pub const TIMER_PERF_HUD: usize = 1;
 const PERF_HUD_INTERVAL_MS: u32 = 250;
 /// Win32 timer ID driving input caret blink matching system `GetCaretBlinkTime()`.
 pub const TIMER_CARET_BLINK: usize = 2;
+/// Win32 one-shot timer ID deferring `trim_working_set()` until 45 s of tray idle.
+pub const TIMER_IDLE_TRIM: usize = 3;
+const IDLE_TRIM_DELAY_MS: u32 = 45_000;
 /// Posted internally when the caret blink timer toggles visibility.
 pub const WM_APP_CARET_BLINK: u32 = 0x8013;
 /// Emitted through `on_app_message` when `Ctrl+,` requests Guz Settings.
@@ -85,6 +88,10 @@ pub const WM_APP_HOTKEY_GUARD_CHANGED: u32 = 0x8018;
 pub const WM_APP_SETTINGS_SPACE: u32 = 0x8019;
 /// Emitted through `on_app_message` on `Shift+Enter` (secondary action).
 pub const WM_APP_EXEC_SECONDARY: u32 = 0x801A;
+/// Emitted through `on_app_message` when the 45 s idle working-set trim timer fires.
+pub const WM_APP_IDLE_TRIM: u32 = 0x801B;
+/// Emitted through `on_app_message` on the 4 Hz Perf HUD refresh timer.
+pub const WM_APP_PERF_HUD_TICK: u32 = 0x801C;
 
 static FOREGROUND_NOTIFY_HWND: AtomicIsize = AtomicIsize::new(0);
 
@@ -153,6 +160,11 @@ pub fn unregister_clipboard_listener(hwnd: HWND) {
 /// Shows, sizes, and centers `hwnd` in the upper third of the active cursor monitor.
 pub fn show_hwnd_at_cursor(hwnd: HWND, width_dp: f32, height_dp: f32) {
     let mon = active_monitor_geometry();
+    show_hwnd_with_monitor(hwnd, &mon, width_dp, height_dp);
+}
+
+/// Shows, sizes, and centers `hwnd` using an already-queried `MonitorInfo` (avoids duplicate display queries).
+pub fn show_hwnd_with_monitor(hwnd: HWND, mon: &MonitorInfo, width_dp: f32, height_dp: f32) {
     let width_px = mon.dp_to_px(width_dp);
     let height_px = mon.dp_to_px(height_dp);
     let (x, y) = mon.center_upper_third_origin(width_px, height_px);
@@ -172,6 +184,20 @@ pub fn show_hwnd_at_cursor(hwnd: HWND, width_dp: f32, height_dp: f32) {
         );
         let _ = SetForegroundWindow(hwnd);
         let _ = SetFocus(Some(hwnd));
+    }
+}
+
+/// Arms or cancels the 45-second one-shot tray idle timer for deferred `trim_working_set()`.
+pub fn set_idle_trim_timer(hwnd: HWND, enabled: bool) {
+    if hwnd.is_invalid() {
+        return;
+    }
+    unsafe {
+        if enabled {
+            let _ = SetTimer(Some(hwnd), TIMER_IDLE_TRIM, IDLE_TRIM_DELAY_MS, None);
+        } else {
+            let _ = KillTimer(Some(hwnd), TIMER_IDLE_TRIM);
+        }
     }
 }
 
@@ -339,7 +365,10 @@ pub fn set_backdrop_hwnd(hwnd: HWND, is_dark: bool, use_acrylic: bool, follow_sy
         state.is_dark.set(is_dark);
         state.use_acrylic.set(use_acrylic);
         state.follow_system_theme.set(follow_system_theme);
-        apply_backdrop(hwnd, is_dark, use_acrylic);
+        if state.applied_backdrop.get() != Some((is_dark, use_acrylic)) {
+            state.applied_backdrop.set(Some((is_dark, use_acrylic)));
+            apply_backdrop(hwnd, is_dark, use_acrylic);
+        }
     }
 }
 
@@ -359,6 +388,8 @@ pub trait WindowCallbacks {
     fn on_mouse_up(&mut self) {}
     fn on_mouse_wheel(&mut self, delta: i32);
     fn on_app_message(&mut self, msg: u32, wparam: WPARAM, lparam: LPARAM);
+    /// Optional pre-drain DXGI frame latency wait so fresh input lands on the upcoming VBlank.
+    fn wait_for_frame_latency(&self, _timeout_ms: u32) {}
     /// Renders if needed and returns `true` while animating, `false` when settled (0% idle CPU).
     fn on_tick_and_present(&mut self) -> bool;
     fn on_resize(&mut self, width_px: u32, height_px: u32, dpi_scale: f32);
@@ -383,6 +414,7 @@ struct HostState {
     dpi_scale: Cell<f32>,
     is_dark: Cell<bool>,
     use_acrylic: Cell<bool>,
+    applied_backdrop: Cell<Option<(bool, bool)>>,
     follow_system_theme: Cell<bool>,
     settings_mode: Cell<bool>,
     suppress_focus_hide: Cell<bool>,
@@ -408,6 +440,7 @@ impl HostState {
             dpi_scale: Cell::new(dpi_scale),
             is_dark: Cell::new(is_dark),
             use_acrylic: Cell::new(use_acrylic),
+            applied_backdrop: Cell::new(None),
             follow_system_theme: Cell::new(true),
             settings_mode: Cell::new(false),
             suppress_focus_hide: Cell::new(false),
@@ -518,6 +551,9 @@ impl WindowHost {
         let fg_hook = (!raw_hook.is_invalid()).then_some(raw_hook);
 
         apply_backdrop(hwnd, is_dark, use_acrylic);
+        unsafe {
+            (*state_ptr).applied_backdrop.set(Some((is_dark, use_acrylic)));
+        }
         let clipboard_listener = register_clipboard_listener(hwnd);
         let tray = Some(TrayIcon::new(hwnd, "Guz"));
 
@@ -583,11 +619,13 @@ impl WindowHost {
     }
 
     pub fn set_backdrop(&self, is_dark: bool, use_acrylic: bool) {
-        unsafe {
-            (*self.state_ptr).is_dark.set(is_dark);
-            (*self.state_ptr).use_acrylic.set(use_acrylic);
+        let state = unsafe { &*self.state_ptr };
+        state.is_dark.set(is_dark);
+        state.use_acrylic.set(use_acrylic);
+        if state.applied_backdrop.get() != Some((is_dark, use_acrylic)) {
+            state.applied_backdrop.set(Some((is_dark, use_acrylic)));
+            apply_backdrop(self.hwnd, is_dark, use_acrylic);
         }
-        apply_backdrop(self.hwnd, is_dark, use_acrylic);
     }
 
     pub fn set_suppress_focus_hide(&self, suppress: bool) {
@@ -636,6 +674,9 @@ impl WindowHost {
         while !state.quit_requested.get() {
             let mut msg = MSG::default();
             if animating {
+                // Wait for the upcoming swapchain slot BEFORE draining input so mouse/key
+                // events arriving during VBlank wait land on this exact frame.
+                callbacks.wait_for_frame_latency(16);
                 while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() } {
                     if msg.message == WM_QUIT {
                         state.quit_requested.set(true);
@@ -924,12 +965,27 @@ unsafe extern "system" fn wndproc(
         }
         WM_TIMER => {
             if wparam.0 == TIMER_PERF_HUD {
-                state.wake_anim.set(true);
+                state.push(PendingEvent::AppMessage(
+                    WM_APP_PERF_HUD_TICK,
+                    WPARAM(0),
+                    LPARAM(0),
+                ));
                 return LRESULT(0);
             }
             if wparam.0 == TIMER_CARET_BLINK {
                 state.push(PendingEvent::AppMessage(
                     WM_APP_CARET_BLINK,
+                    WPARAM(0),
+                    LPARAM(0),
+                ));
+                return LRESULT(0);
+            }
+            if wparam.0 == TIMER_IDLE_TRIM {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), TIMER_IDLE_TRIM);
+                }
+                state.push(PendingEvent::AppMessage(
+                    WM_APP_IDLE_TRIM,
                     WPARAM(0),
                     LPARAM(0),
                 ));
@@ -959,7 +1015,9 @@ unsafe extern "system" fn wndproc(
                 };
                 if dark != state.is_dark.get() {
                     state.is_dark.set(dark);
-                    apply_backdrop(hwnd, dark, state.use_acrylic.get());
+                    let acrylic = state.use_acrylic.get();
+                    state.applied_backdrop.set(Some((dark, acrylic)));
+                    apply_backdrop(hwnd, dark, acrylic);
                 }
                 state.push(PendingEvent::Command(WindowCommand::ThemeChanged(dark)));
             }

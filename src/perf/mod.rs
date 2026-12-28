@@ -156,8 +156,29 @@ impl FrameTracker {
     }
 
     #[inline]
+    pub fn wake_to_frame_ms(&self) -> f32 {
+        self.wake_to_frame_ms
+    }
+
+    #[inline]
+    pub fn set_wake_to_frame_ms(&mut self, ms: f32) {
+        self.wake_to_frame_ms = ms;
+    }
+
+    #[inline]
     pub fn reset_jank(&mut self) {
         self.jank_frames = 0;
+    }
+
+    /// Resets frame history, totals, jank counter, and frame clock before a fresh benchmark window.
+    #[inline]
+    pub fn reset_samples(&mut self) {
+        self.samples_ms.fill(0.0);
+        self.head = 0;
+        self.count = 0;
+        self.total_frames = 0;
+        self.jank_frames = 0;
+        self.last_frame_tick = 0;
     }
 
     /// Copies the most recent `SPARKLINE_LEN` frames (oldest -> newest) without allocating.

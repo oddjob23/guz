@@ -136,12 +136,7 @@ impl Renderer {
         dpi_scale: f32,
         target_hz: f32,
     ) -> Result<Self> {
-        let max_h_dp = UiMode::MonitorControl
-            .target_height_dp()
-            .max(UiMode::Settings.target_height_dp());
-        let max_height_px = height_px
-            .max((max_h_dp * dpi_scale.max(1.0)).round().max(1.0) as u32);
-        let surface = D2DSurface::new(hwnd, width_px, max_height_px, dpi_scale)?;
+        let surface = D2DSurface::new(hwnd, width_px, height_px, dpi_scale)?;
         let formats = TextFormats::new()?;
         let scale = surface.dpi_scale();
         let width_dp = surface.width_px() as f32 / scale;
@@ -176,11 +171,12 @@ impl Renderer {
             self.surface.dpi_scale()
         };
         let dpi_changed = (scale - self.surface.dpi_scale()).abs() >= 0.001;
-        let cap_h_px = if dpi_changed {
-            let max_h_dp = UiMode::MonitorControl
-                .target_height_dp()
-                .max(UiMode::Settings.target_height_dp());
-            height_px.max((max_h_dp * scale).round().max(1.0) as u32)
+        let max_h_dp = UiMode::MonitorControl
+            .target_height_dp()
+            .max(UiMode::Settings.target_height_dp());
+        let max_h_px = (max_h_dp * scale).round().max(1.0) as u32;
+        let cap_h_px = if height_px > self.surface.height_px() || dpi_changed {
+            height_px.max(if height_px > (80.0 * scale) as u32 { max_h_px } else { height_px })
         } else {
             height_px
         };
@@ -213,10 +209,15 @@ impl Renderer {
         self.atlas.contains(key)
     }
 
-    pub fn upload_icon(&mut self, key: &str, w: u32, h: u32, premul_bgra: &[u8]) -> bool {
-        self.atlas
-            .insert_bgra(self.surface.device_context(), key, w, h, premul_bgra)
-            .is_some()
+    pub fn upload_icon(&mut self, key: &str, w: u32, h: u32, premul_bgra: &[u8]) -> (bool, bool) {
+        let (slot, evicted) =
+            self.atlas
+                .insert_bgra(self.surface.device_context(), key, w, h, premul_bgra);
+        (slot.is_some(), evicted)
+    }
+
+    pub fn clear_text_caches(&self) {
+        self.formats.clear_caches();
     }
 
     pub fn begin_open(&mut self) {
@@ -256,9 +257,8 @@ impl Renderer {
         self.anim.refresh_reduced_motion();
     }
 
-    /// Renders and presents one frame at native refresh rate.
-    ///
-    /// Returns `true` while any spring animation remains active (caller should keep pumping frames).
+    /// Renders and presents one frame at native refresh rate (`D2DSurface` guarantees
+    /// exact 1:1 waitable latency-token pairing even when the caller pre-waited).
     pub fn render_frame(
         &mut self,
         state: &UiState,
@@ -267,18 +267,38 @@ impl Renderer {
         hit_layout: &mut HitLayout,
     ) -> bool {
         self.surface.wait_for_frame_latency(16);
-        self.sparkline_scratch.copy_from_slice(sparkline);
+        if state.show_perf_hud {
+            self.sparkline_scratch.copy_from_slice(sparkline);
+        }
         self.render_internal(state, perf, hit_layout, 1)
     }
 
-    /// Draws and presents a full synthetic frame (including Perf HUD) for `--perf-smoke`.
+    /// Renders and presents Frame 0 with `sync_interval = 0` immediately before `SWP_SHOWWINDOW`
+    /// so DWM's first visible composition pass never flashes a stale previous-session frame.
+    pub fn present_initial_frame(
+        &mut self,
+        state: &UiState,
+        perf: &PerfSnapshot,
+        sparkline: &[f32; SPARKLINE_LEN],
+        hit_layout: &mut HitLayout,
+    ) -> bool {
+        self.surface.wait_for_frame_latency(16);
+        if state.show_perf_hud {
+            self.sparkline_scratch.copy_from_slice(sparkline);
+        }
+        self.render_internal(state, perf, hit_layout, 0)
+    }
+
+    /// Draws and presents an uncapped synthetic frame (including Perf HUD) for `--perf-smoke`.
     pub fn draw_synthetic_perf_frame(
         &mut self,
         state: &UiState,
         perf: &PerfSnapshot,
         sparkline: &[f32; SPARKLINE_LEN],
     ) {
-        self.sparkline_scratch.copy_from_slice(sparkline);
+        if state.show_perf_hud {
+            self.sparkline_scratch.copy_from_slice(sparkline);
+        }
         let mut hit = core::mem::take(&mut self.synthetic_hit);
         let _ = self.render_internal(state, perf, &mut hit, 0);
         self.synthetic_hit = hit;
@@ -292,7 +312,10 @@ impl Renderer {
         perf: &PerfSnapshot,
         sparkline: &[f32; SPARKLINE_LEN],
     ) {
-        self.sparkline_scratch.copy_from_slice(sparkline);
+        self.surface.wait_for_frame_latency(16);
+        if state.show_perf_hud {
+            self.sparkline_scratch.copy_from_slice(sparkline);
+        }
         let mut hit = core::mem::take(&mut self.synthetic_hit);
         let _ = self.render_internal(state, perf, &mut hit, 0);
         self.synthetic_hit = hit;

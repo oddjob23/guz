@@ -141,44 +141,49 @@ impl PluginManager {
     }
 
     pub fn query(&self, ctx: &QueryCtx<'_>, out: &mut Vec<ResultItem>) {
-        let plugins = self.active_plugins();
-
         // Explicit prefix routing (`mon ...`, `cb ...`): route only to the matching plugin.
-        if let Some((prefix_plugin, stripped)) = match_prefix(&plugins, ctx.trimmed) {
-            if self.enabled.is_enabled(prefix_plugin.id()) {
-                let sub_ctx = QueryCtx {
-                    raw_query: ctx.raw_query,
-                    trimmed: stripped,
-                    active_category: prefix_plugin.category(),
-                    index: ctx.index,
-                    max_results: ctx.max_results,
-                };
-                prefix_plugin.query(&sub_ctx, out);
-                out.sort_by(|a, b| b.score.cmp(&a.score));
+        let mut matched_prefix = false;
+        self.for_each_plugin(|plugin| {
+            if matched_prefix {
+                return;
             }
+            if let Some(stripped) = strip_plugin_prefix(plugin, ctx.trimmed) {
+                matched_prefix = true;
+                if self.enabled.is_enabled(plugin.id()) {
+                    let sub_ctx = QueryCtx {
+                        raw_query: ctx.raw_query,
+                        trimmed: stripped,
+                        active_category: plugin.category(),
+                        index: ctx.index,
+                        max_results: ctx.max_results,
+                    };
+                    plugin.query(&sub_ctx, out);
+                }
+            }
+        });
+        if matched_prefix {
             return;
         }
 
-        for plugin in plugins {
+        self.for_each_plugin(|plugin| {
             if !self.enabled.is_enabled(plugin.id()) {
-                continue;
+                return;
             }
             if ctx.active_category != Category::All && ctx.active_category != plugin.category() {
-                continue;
+                return;
             }
             plugin.query(ctx, out);
-        }
-
-        out.sort_by(|a, b| b.score.cmp(&a.score));
+        });
     }
 
     pub fn execute(&self, plugin_id: &str, item_id: &str, action: ActionKind) -> ExecOutcome {
-        for plugin in self.active_plugins() {
-            if plugin.id() == plugin_id {
-                return plugin.execute(item_id, action);
+        let mut outcome = None;
+        self.for_each_plugin(|plugin| {
+            if outcome.is_none() && plugin.id() == plugin_id {
+                outcome = Some(plugin.execute(item_id, action));
             }
-        }
-        ExecOutcome::KeepOpen { toast: None }
+        });
+        outcome.unwrap_or(ExecOutcome::KeepOpen { toast: None })
     }
 
     pub fn status_badge(&self) -> Option<String> {
@@ -295,44 +300,42 @@ impl PluginManager {
         ));
     }
 
-    fn active_plugins(&self) -> Vec<&dyn LauncherPlugin> {
-        let mut list: Vec<&dyn LauncherPlugin> = Vec::with_capacity(5);
-        #[cfg(feature = "plugin-calc")]
-        list.push(&self.calc);
-        #[cfg(feature = "plugin-clipboard")]
-        list.push(&self.clipboard);
-        #[cfg(feature = "plugin-monitor")]
-        list.push(&self.monitor);
-        #[cfg(feature = "plugin-system")]
-        list.push(&self.system);
+    pub fn request_file_preview(&self, item_id: &str) {
+        let _ = item_id;
         #[cfg(feature = "plugin-files")]
-        list.push(&self.files);
-        list
+        if self.enabled.files {
+            self.files.request_preview_for_id(item_id);
+        }
+    }
+
+    fn for_each_plugin(&self, mut f: impl FnMut(&dyn LauncherPlugin)) {
+        #[cfg(feature = "plugin-calc")]
+        f(&self.calc);
+        #[cfg(feature = "plugin-clipboard")]
+        f(&self.clipboard);
+        #[cfg(feature = "plugin-monitor")]
+        f(&self.monitor);
+        #[cfg(feature = "plugin-system")]
+        f(&self.system);
+        #[cfg(feature = "plugin-files")]
+        f(&self.files);
     }
 }
 
-fn match_prefix<'a>(
-    plugins: &[&'a dyn LauncherPlugin],
-    trimmed: &'a str,
-) -> Option<(&'a dyn LauncherPlugin, &'a str)> {
-    if trimmed.is_empty() {
+fn strip_plugin_prefix<'a>(plugin: &dyn LauncherPlugin, trimmed: &'a str) -> Option<&'a str> {
+    let prefix = plugin.prefix();
+    if prefix.is_empty() || trimmed.len() < prefix.len() {
         return None;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    for &plugin in plugins {
-        let prefix = plugin.prefix();
-        if prefix.is_empty() {
-            continue;
-        }
-        if lower == prefix {
-            return Some((plugin, ""));
-        }
-        if let Some(rest) = lower.strip_prefix(prefix)
-            && rest.starts_with(char::is_whitespace)
-        {
-            let offset = prefix.len();
-            return Some((plugin, trimmed[offset..].trim_start()));
-        }
+    if !trimmed.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes()) {
+        return None;
+    }
+    let rest = &trimmed[prefix.len()..];
+    if rest.is_empty() {
+        return Some("");
+    }
+    if rest.starts_with(char::is_whitespace) {
+        return Some(rest.trim_start());
     }
     None
 }

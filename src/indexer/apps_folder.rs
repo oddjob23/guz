@@ -1,5 +1,6 @@
 //! Enumeration of `shell:AppsFolder` for Win32 and UWP/MSIX Store apps.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use windows::Win32::UI::Shell::{
@@ -21,6 +22,18 @@ const MAX_APPS_FOLDER_ITEMS: usize = 2_000;
 /// `SIGDN_DESKTOPABSOLUTEPARSING` (the AUMID/parsing-name constant in Windows SDK /
 /// `windows 0.101.0`) for launch activation.
 pub fn scan_apps_folder() -> Vec<AppEntry> {
+    let empty_names = HashSet::new();
+    let empty_targets = HashSet::new();
+    scan_apps_folder_filtered(&empty_names, &empty_targets)
+}
+
+/// Discovers installed Win32 and UWP/MSIX apps exposed under `shell:AppsFolder`,
+/// skipping redundant `SIGDN_FILESYSPATH` + `Path::exists()` probes for items already
+/// resolved from Start Menu `.lnk` files.
+pub fn scan_apps_folder_filtered(
+    seen_names: &HashSet<String>,
+    seen_targets: &HashSet<String>,
+) -> Vec<AppEntry> {
     let _com = ComGuard::init_sta();
     let mut entries = Vec::new();
 
@@ -74,13 +87,45 @@ pub fn scan_apps_folder() -> Vec<AppEntry> {
                 continue;
             }
 
+            let is_uwp_aumid = parsing_name.contains('!');
+            if !is_uwp_aumid {
+                let compact = super::compact_name_key(&name);
+                if (!compact.is_empty() && seen_names.contains(&compact))
+                    || seen_targets.contains(&parsing_name.to_ascii_lowercase())
+                {
+                    continue;
+                }
+            }
+
+            let shell_icon = format!("shell:AppsFolder\\{parsing_name}");
+
+            if is_uwp_aumid {
+                entries.push(build_app_entry(
+                    format!("uwp:{}", parsing_name.to_ascii_lowercase()),
+                    name,
+                    "Microsoft Store App".to_string(),
+                    shell_icon.clone(),
+                    None,
+                    None,
+                    Some(parsing_name),
+                    Some(shell_icon),
+                    AppKind::Uwp,
+                    None,
+                ));
+                continue;
+            }
+
             let fs_path = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }
                 .ok()
                 .map(pwstr_to_string_and_free)
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
 
-            let shell_icon = format!("shell:AppsFolder\\{parsing_name}");
+            if let Some(ref p) = fs_path
+                && seen_targets.contains(&p.to_ascii_lowercase())
+            {
+                continue;
+            }
 
             if let Some(exe_path) = fs_path.filter(|p| Path::new(p).exists()) {
                 entries.push(build_app_entry(
