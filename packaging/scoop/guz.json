@@ -1,13 +1,13 @@
 {
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Ultra-lightweight native Rust Windows 11 launcher, utility bar, and display controller.",
   "homepage": "https://github.com/oddjob23/guz",
   "license": "MIT",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/oddjob23/guz/releases/download/v0.1.0/guz-v0.1.0-win64.zip",
+      "url": "https://github.com/oddjob23/guz/releases/download/v0.2.0/guz-v0.2.0-win64.zip",
       "hash": "<SHA256_HEX_LOWERCASE>",
-      "extract_dir": "guz-v0.1.0-win64"
+      "extract_dir": "guz-v0.2.0-win64"
     }
   },
   "bin": "guz.exe",
